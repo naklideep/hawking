@@ -1,0 +1,110 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isPublisher() {
+      return isAuthenticated() && getUserData().role == 'publisher';
+    }
+
+    // ─── Users Collection ─────────────────────────────────────────────
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      // Allow creation during registration; ensure role isn't self-elevated to admin
+      allow create: if isAuthenticated() && request.auth.uid == userId 
+                    && request.resource.data.role in ['publisher', 'subscriber'];
+      // Users can update their own profile details, but NOT their role or account status
+      allow update: if isOwner(userId)
+                    && request.resource.data.role == resource.data.role
+                    && request.resource.data.accountStatus == resource.data.accountStatus;
+      allow delete: if false; // Accounts cannot be directly deleted by clients
+    }
+
+    // ─── Channels Collection ──────────────────────────────────────────
+    match /channels/{channelId} {
+      allow read: if isAuthenticated();
+      allow create: if isPublisher() && request.resource.data.ownerId == request.auth.uid;
+      allow update: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      // Channel Members Subcollection
+      match /members/{memberId} {
+        allow read: if isAuthenticated();
+        // Users can join themselves or publisher can add/remove members
+        allow create, update: if isAuthenticated() && (request.auth.uid == memberId || get(/databases/$(database)/documents/channels/$(channelId)).data.ownerId == request.auth.uid);
+        allow delete: if isAuthenticated() && (request.auth.uid == memberId || get(/databases/$(database)/documents/channels/$(channelId)).data.ownerId == request.auth.uid);
+      }
+
+      // Channel Messages Subcollection
+      match /messages/{messageId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated() && request.resource.data.senderId == request.auth.uid;
+        allow update, delete: if isAuthenticated() && (
+          resource.data.senderId == request.auth.uid ||
+          get(/databases/$(database)/documents/channels/$(channelId)).data.ownerId == request.auth.uid
+        );
+      }
+    }
+
+    // ─── Groups Collection ────────────────────────────────────────────
+    match /groups/{groupId} {
+      allow read: if isAuthenticated();
+      allow create: if isPublisher() && request.resource.data.ownerId == request.auth.uid;
+      allow update: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      // Group Members Subcollection
+      match /members/{memberId} {
+        allow read: if isAuthenticated();
+        allow create, update: if isAuthenticated() && (request.auth.uid == memberId || get(/databases/$(database)/documents/groups/$(groupId)).data.ownerId == request.auth.uid);
+        allow delete: if isAuthenticated() && (request.auth.uid == memberId || get(/databases/$(database)/documents/groups/$(groupId)).data.ownerId == request.auth.uid);
+      }
+
+      // Group Messages Subcollection
+      match /messages/{messageId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated() && request.resource.data.senderId == request.auth.uid;
+        allow update, delete: if isAuthenticated() && (
+          resource.data.senderId == request.auth.uid ||
+          get(/databases/$(database)/documents/groups/$(groupId)).data.ownerId == request.auth.uid
+        );
+      }
+    }
+
+    // ─── Conversations (Private 1-on-1) ────────────────────────────────
+    match /conversations/{conversationId} {
+      allow read: if isAuthenticated() && request.auth.uid in resource.data.participantIds;
+      allow create: if isAuthenticated() && request.auth.uid in request.resource.data.participantIds;
+      allow update: if isAuthenticated() && request.auth.uid in resource.data.participantIds;
+
+      match /messages/{messageId} {
+        allow read: if isAuthenticated() && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+        allow create: if isAuthenticated() && request.resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // ─── Join Requests & Reports ──────────────────────────────────────
+    match /joinRequests/{requestId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update: if isPublisher();
+    }
+
+    match /reports/{reportId} {
+      allow create: if isAuthenticated() && request.resource.data.reporterId == request.auth.uid;
+      allow read: if isAuthenticated() && resource.data.reporterId == request.auth.uid;
+    }
+  }
+}
