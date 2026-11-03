@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "245663237653",
+    "project_id": "hawking-9af06",
+    "storage_bucket": "hawking-9af06.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:245663237653:android:fd8b54057326d0703e301c",
+        "android_client_info": {
+          "package_name": "com.pubsub.pubsub_chat"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "245663237653-blvlto8ital4r0ht7qcsir6h6eolns4r.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBKlV7ceS_pep-Mda-nZfEIW-lv9q97b70"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "245663237653-blvlto8ital4r0ht7qcsir6h6eolns4r.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

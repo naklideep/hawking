@@ -1,27 +1,23 @@
+
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
-import 'package:provider/provider.dart';
-import 'config/firebase_options.dart';
+import 'firebase_options.dart';
 import 'config/theme.dart';
 import 'providers/auth_provider.dart';
 import 'providers/channel_provider.dart';
 import 'router/app_router.dart';
+import 'package:provider/provider.dart';
 
-void main() async {
+Future<void> main() async {
+
   WidgetsFlutterBinding.ensureInitialized();
 
-  try {
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
-    );
-  } catch (e) {
-    debugPrint('Firebase initialization notice: $e');
-  }
+  await Firebase.initializeApp(
+    options: DefaultFirebaseOptions.currentPlatform,
+  );
 
   runApp(const PubSubApp());
-}
-
-class PubSubApp extends StatelessWidget {
+}class PubSubApp extends StatelessWidget {
   const PubSubApp({super.key});
 
   @override

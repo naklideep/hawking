@@ -1,3 +1,4 @@
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 class ChannelModel {
@@ -7,7 +8,7 @@ class ChannelModel {
   final String ownerId;
   final String ownerName;
   final String? imageUrl;
-  final String visibility; // 'public' or 'private'
+  final String visibility;
   final bool subscriberMessagingEnabled;
   final bool subscriberInvitationsEnabled;
   final int memberCount;
@@ -33,7 +34,14 @@ class ChannelModel {
     required this.updatedAt,
   });
 
-  factory ChannelModel.fromMap(Map<String, dynamic> map, {String? id}) {
+  // ============================================================
+  // FROM MAP
+  // ============================================================
+
+  factory ChannelModel.fromMap(
+      Map<String, dynamic> map, {
+        String? id,
+      }) {
     return ChannelModel(
       id: id ?? map['id'] as String? ?? '',
       name: map['name'] as String? ?? '',
@@ -42,20 +50,38 @@ class ChannelModel {
       ownerName: map['ownerName'] as String? ?? '',
       imageUrl: map['imageUrl'] as String?,
       visibility: map['visibility'] as String? ?? 'public',
-      subscriberMessagingEnabled: map['subscriberMessagingEnabled'] as bool? ?? true,
-      subscriberInvitationsEnabled: map['subscriberInvitationsEnabled'] as bool? ?? false,
+      subscriberMessagingEnabled:
+      map['subscriberMessagingEnabled'] as bool? ?? true,
+      subscriberInvitationsEnabled:
+      map['subscriberInvitationsEnabled'] as bool? ?? false,
       memberCount: (map['memberCount'] as num?)?.toInt() ?? 0,
       messageCount: (map['messageCount'] as num?)?.toInt() ?? 0,
-      pinnedMessageIds: List<String>.from(map['pinnedMessageIds'] ?? const []),
+      pinnedMessageIds: List<String>.from(
+        map['pinnedMessageIds'] ?? const [],
+      ),
       createdAt: _toDateTime(map['createdAt']),
       updatedAt: _toDateTime(map['updatedAt']),
     );
   }
 
-  factory ChannelModel.fromFirestore(DocumentSnapshot doc) {
-    final data = doc.data() as Map<String, dynamic>? ?? {};
-    return ChannelModel.fromMap(data, id: doc.id);
+  // ============================================================
+  // FROM FIRESTORE
+  // ============================================================
+
+  factory ChannelModel.fromFirestore(
+      DocumentSnapshot<Map<String, dynamic>> doc,
+      ) {
+    final data = doc.data() ?? {};
+
+    return ChannelModel.fromMap(
+      data,
+      id: doc.id,
+    );
   }
+
+  // ============================================================
+  // TO MAP
+  // ============================================================
 
   Map<String, dynamic> toMap() {
     return {
@@ -66,8 +92,10 @@ class ChannelModel {
       'ownerName': ownerName,
       'imageUrl': imageUrl,
       'visibility': visibility,
-      'subscriberMessagingEnabled': subscriberMessagingEnabled,
-      'subscriberInvitationsEnabled': subscriberInvitationsEnabled,
+      'subscriberMessagingEnabled':
+      subscriberMessagingEnabled,
+      'subscriberInvitationsEnabled':
+      subscriberInvitationsEnabled,
       'memberCount': memberCount,
       'messageCount': messageCount,
       'pinnedMessageIds': pinnedMessageIds,
@@ -75,6 +103,10 @@ class ChannelModel {
       'updatedAt': Timestamp.fromDate(updatedAt),
     };
   }
+
+  // ============================================================
+  // CREATE MAP
+  // ============================================================
 
   Map<String, dynamic> toCreateMap() {
     return {
@@ -85,8 +117,10 @@ class ChannelModel {
       'ownerName': ownerName,
       'imageUrl': imageUrl,
       'visibility': visibility,
-      'subscriberMessagingEnabled': subscriberMessagingEnabled,
-      'subscriberInvitationsEnabled': subscriberInvitationsEnabled,
+      'subscriberMessagingEnabled':
+      subscriberMessagingEnabled,
+      'subscriberInvitationsEnabled':
+      subscriberInvitationsEnabled,
       'memberCount': memberCount,
       'messageCount': messageCount,
       'pinnedMessageIds': pinnedMessageIds,
@@ -95,6 +129,10 @@ class ChannelModel {
     };
   }
 
+  // ============================================================
+  // COPY WITH
+  // ============================================================
+
   ChannelModel copyWith({
     String? id,
     String? name,
@@ -102,6 +140,7 @@ class ChannelModel {
     String? ownerId,
     String? ownerName,
     String? imageUrl,
+    bool clearImageUrl = false,
     String? visibility,
     bool? subscriberMessagingEnabled,
     bool? subscriberInvitationsEnabled,
@@ -117,21 +156,40 @@ class ChannelModel {
       description: description ?? this.description,
       ownerId: ownerId ?? this.ownerId,
       ownerName: ownerName ?? this.ownerName,
-      imageUrl: imageUrl ?? this.imageUrl,
+      imageUrl: clearImageUrl ? null : imageUrl ?? this.imageUrl,
       visibility: visibility ?? this.visibility,
-      subscriberMessagingEnabled: subscriberMessagingEnabled ?? this.subscriberMessagingEnabled,
-      subscriberInvitationsEnabled: subscriberInvitationsEnabled ?? this.subscriberInvitationsEnabled,
+      subscriberMessagingEnabled:
+      subscriberMessagingEnabled ??
+          this.subscriberMessagingEnabled,
+      subscriberInvitationsEnabled:
+      subscriberInvitationsEnabled ??
+          this.subscriberInvitationsEnabled,
       memberCount: memberCount ?? this.memberCount,
       messageCount: messageCount ?? this.messageCount,
-      pinnedMessageIds: pinnedMessageIds ?? this.pinnedMessageIds,
+      pinnedMessageIds:
+      pinnedMessageIds ?? this.pinnedMessageIds,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 
+  // ============================================================
+  // TIMESTAMP CONVERSION
+  // ============================================================
+
   static DateTime _toDateTime(dynamic value) {
-    if (value is Timestamp) return value.toDate();
-    if (value is DateTime) return value;
+    if (value is Timestamp) {
+      return value.toDate();
+    }
+
+    if (value is DateTime) {
+      return value;
+    }
+
+    if (value is String) {
+      return DateTime.tryParse(value) ?? DateTime.now();
+    }
+
     return DateTime.now();
   }
 }
