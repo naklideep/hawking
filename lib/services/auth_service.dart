@@ -72,6 +72,7 @@ class AuthService {
     return profile;
   }
 
+  // REGISTER
   Future<UserModel> registerWithEmailAndPassword({
     required String email,
     required String password,
@@ -79,64 +80,105 @@ class AuthService {
     required String username,
     required String requestedRole,
   }) async {
-    // 1. Check if username is already taken.
-    final usernameQuery = await _firestore
-        .collection(AppConstants.usersCollection)
-        .where(
-      'username',
-      isEqualTo: username.toLowerCase().trim(),
-    )
-        .limit(1)
-        .get();
+    final normalizedUsername = username.toLowerCase().trim();
 
-    if (usernameQuery.docs.isNotEmpty) {
-      throw 'Username is already taken. Please choose another.';
+    if (normalizedUsername.isEmpty) {
+      throw Exception('Username cannot be empty.');
     }
 
-    // 2. Create Firebase Auth user.
-    final cred = await _auth.createUserWithEmailAndPassword(
-      email: email.trim(),
-      password: password,
-    );
+    UserCredential? credential;
 
-    final uid = cred.user!.uid;
+    try {
+      // 1. Create Firebase Authentication account.
+      credential = await _auth.createUserWithEmailAndPassword(
+        email: email.trim(),
+        password: password,
+      );
 
-    // Default role assignment logic.
-    final assignedRole =
-    (requestedRole == AppConstants.rolePublisher)
-        ? AppConstants.rolePublisher
-        : AppConstants.roleSubscriber;
+      final user = credential.user;
 
-    final initialStatus =
-    (assignedRole == AppConstants.rolePublisher)
-        ? AppConstants.statusActive
-        : AppConstants.statusActive;
+      if (user == null) {
+        throw Exception('Unable to create authentication account.');
+      }
 
-    final userModel = UserModel(
-      uid: uid,
-      displayName: displayName.trim(),
-      username: username.toLowerCase().trim(),
-      email: email.trim(),
-      role: assignedRole,
-      accountStatus: initialStatus,
-      createdAt: DateTime.now(),
-      updatedAt: DateTime.now(),
-    );
+      final uid = user.uid;
 
-    // 3. Write private user profile.
-    await _firestore
-        .collection(AppConstants.usersCollection)
-        .doc(uid)
-        .set(userModel.toCreateMap());
+      // 2. Prepare Firestore references.
+      final usernameRef = _firestore
+          .collection('usernames')
+          .doc(normalizedUsername);
 
-    // 4. Create public member profile.
-    await _syncPublicProfile(userModel);
+      final userRef = _firestore
+          .collection(AppConstants.usersCollection)
+          .doc(uid);
 
-    await cred.user!.updateDisplayName(displayName.trim());
+      final publicProfileRef = _firestore
+          .collection('publicProfiles')
+          .doc(uid);
 
-    return userModel;
+      // 3. Assign a safe default role.
+      // Publisher privileges should be granted through trusted authorization.
+      final assignedRole = AppConstants.roleSubscriber;
+
+      final initialStatus = AppConstants.statusActive;
+
+      final userModel = UserModel(
+        uid: uid,
+        displayName: displayName.trim(),
+        username: normalizedUsername,
+        email: email.trim(),
+        role: assignedRole,
+        accountStatus: initialStatus,
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      );
+
+      // 4. Atomically reserve username and create profiles.
+      await _firestore.runTransaction((transaction) async {
+        final usernameSnapshot = await transaction.get(usernameRef);
+
+        if (usernameSnapshot.exists) {
+          throw Exception(
+            'Username is already taken. Please choose another.',
+          );
+        }
+
+        transaction.set(usernameRef, {
+          'uid': uid,
+        });
+
+        transaction.set(
+          userRef,
+          userModel.toCreateMap(),
+        );
+
+        final publicData = <String, dynamic>{
+          'displayName': userModel.displayName,
+          'username': userModel.username,
+        };
+
+        transaction.set(publicProfileRef, publicData);
+      });
+
+      // 5. Update Firebase Auth display name.
+      await user.updateDisplayName(displayName.trim());
+
+      return userModel;
+    } catch (e) {
+      // Roll back the newly created Auth account if registration fails.
+      if (credential?.user != null) {
+        try {
+          await credential!.user!.delete();
+        } catch (deleteError) {
+          print('Auth rollback failed: $deleteError');
+        }
+      }
+
+      rethrow;
+    }
   }
 
+  // LOGIN
   Future<UserModel?> signInWithEmailAndPassword({
     required String email,
     required String password,
@@ -151,24 +193,28 @@ class AuthService {
     if (profile != null &&
         profile.accountStatus == AppConstants.statusSuspended) {
       await _auth.signOut();
-      throw 'Your account has been suspended. Please contact support.';
+      throw Exception(
+        'Your account has been suspended. Please contact support.',
+      );
     }
 
     return profile;
   }
 
+  // RESET PASSWORD
   Future<void> sendPasswordResetEmail(String email) async {
     await _auth.sendPasswordResetEmail(
       email: email.trim(),
     );
   }
 
+  // UPDATE PROFILE
   Future<void> updateProfile({
     required String displayName,
     File? newProfileImage,
   }) async {
     final user = _auth.currentUser;
-    if (user == null) throw 'Not authenticated';
+    if (user == null) throw Exception('Not authenticated');
 
     String? photoUrl;
 
@@ -200,7 +246,6 @@ class AuthService {
         .doc(user.uid)
         .update(updateData);
 
-    // Sync updated information to public profile.
     final updatedProfile = await getUserProfile(user.uid);
 
     if (updatedProfile != null) {
@@ -208,6 +253,7 @@ class AuthService {
     }
   }
 
+  // LOGOUT
   Future<void> signOut() async {
     await _auth.signOut();
   }
