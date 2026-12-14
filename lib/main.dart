@@ -68,7 +68,7 @@ class _AppRouterHostState extends State<_AppRouterHost> {
       debugShowCheckedModeBanner: false,
       theme: ThemeConfig.lightTheme,
       darkTheme: ThemeConfig.darkTheme,
-      themeMode: ThemeMode.system,
+      themeMode: ThemeMode.light,
       routerConfig: _router!,
     );
   }
