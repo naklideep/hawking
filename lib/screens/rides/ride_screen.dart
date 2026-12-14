@@ -1,4 +1,3 @@
-
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -53,6 +52,30 @@ class _RideScreenState extends State<RideScreen> {
   bool _leavingRide = false;
   bool _removed = false;
 
+  // Created once so rebuilds (GPS / location updates) don't restart them,
+  // which caused the chat and member cards to flicker.
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _messagesStream =
+  _ride
+      .collection('messages')
+      .orderBy('sentAt', descending: true)
+      .limit(100)
+      .snapshots();
+
+  final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
+  _profileStreams = {};
+
+  Stream<DocumentSnapshot<Map<String, dynamic>>> _profileStream(
+      String uid,
+      ) {
+    return _profileStreams.putIfAbsent(
+      uid,
+          () => FirebaseFirestore.instance
+          .collection('publicProfiles')
+          .doc(uid)
+          .snapshots(),
+    );
+  }
+
   bool get _isDriver => _data?['driverId'] == _user.uid;
 
   List<String> get _memberIds {
@@ -105,6 +128,7 @@ class _RideScreenState extends State<RideScreen> {
 
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
+                  behavior: SnackBarBehavior.floating,
                   content: Text(
                     'You are no longer a member of this ride.',
                   ),
@@ -252,6 +276,12 @@ class _RideScreenState extends State<RideScreen> {
     setState(() => _notice = message);
   }
 
+  // UI ONLY: dismiss the inline notice
+  void _dismissNotice() {
+    if (!mounted) return;
+    setState(() => _notice = null);
+  }
+
   // FOCUS MAP ON A MEMBER
   void _focusMember(String uid) {
     LatLng? point;
@@ -272,7 +302,24 @@ class _RideScreenState extends State<RideScreen> {
       return;
     }
 
+    HapticFeedback.selectionClick();
     _mapController.move(point, 16);
+  }
+
+  // UI ONLY: re-fit the camera on the route or destination
+  void _fitRoute(List<LatLng> route, LatLng? endPoint) {
+    HapticFeedback.selectionClick();
+
+    if (route.length >= 2) {
+      _mapController.fitCamera(
+        CameraFit.coordinates(
+          coordinates: route,
+          padding: const EdgeInsets.all(40),
+        ),
+      );
+    } else if (endPoint != null) {
+      _mapController.move(endPoint, 15);
+    }
   }
 
   // INVITE MEMBERS
@@ -286,6 +333,7 @@ class _RideScreenState extends State<RideScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
+          behavior: SnackBarBehavior.floating,
           content: Text('Invitation link copied!'),
         ),
       );
@@ -308,6 +356,7 @@ class _RideScreenState extends State<RideScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        icon: const Icon(Icons.person_remove_alt_1_rounded),
         title: const Text('Remove passenger?'),
         content: Text(
           'Remove $name from this ride?',
@@ -318,6 +367,10 @@ class _RideScreenState extends State<RideScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
             onPressed: () => Navigator.pop(context, true),
             child: const Text('Remove'),
           ),
@@ -338,7 +391,10 @@ class _RideScreenState extends State<RideScreen> {
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$name removed from ride.')),
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('$name removed from ride.'),
+        ),
       );
     } catch (error) {
       _show('Unable to remove passenger: $error');
@@ -352,6 +408,7 @@ class _RideScreenState extends State<RideScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        icon: const Icon(Icons.logout_rounded),
         title: const Text('Leave this ride?'),
         content: const Text(
           'You will be removed from this ride and '
@@ -363,6 +420,10 @@ class _RideScreenState extends State<RideScreen> {
             child: const Text('Stay'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
             onPressed: () => Navigator.pop(context, true),
             child: const Text('Leave Ride'),
           ),
@@ -441,6 +502,7 @@ class _RideScreenState extends State<RideScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        icon: const Icon(Icons.flag_rounded),
         title: const Text('End this ride?'),
         content: const Text(
           'Passengers will no longer be able to share locations '
@@ -452,6 +514,10 @@ class _RideScreenState extends State<RideScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
             onPressed: () => Navigator.pop(context, true),
             child: const Text('End Ride'),
           ),
@@ -472,6 +538,123 @@ class _RideScreenState extends State<RideScreen> {
         setState(() => _endingRide = false);
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // UI HELPERS (presentation only)
+  // ---------------------------------------------------------------------------
+
+  String _timeLabel(dynamic timestamp) {
+    if (timestamp is! Timestamp) return '';
+    final date = timestamp.toDate();
+    final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
+    final minute = date.minute.toString().padLeft(2, '0');
+    final period = date.hour >= 12 ? 'PM' : 'AM';
+    return '$hour:$minute $period';
+  }
+
+  Widget _appBarSpinner() {
+    return const SizedBox(
+      width: 18,
+      height: 18,
+      child: CircularProgressIndicator(strokeWidth: 2),
+    );
+  }
+
+  Widget _mapButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Material(
+      color: scheme.surface,
+      elevation: 3,
+      shape: const CircleBorder(),
+      child: IconButton(
+        tooltip: tooltip,
+        onPressed: onPressed,
+        icon: Icon(icon, color: scheme.onSurface),
+      ),
+    );
+  }
+
+  Widget _statusPill({
+    required bool active,
+    required bool sharing,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+
+    final Color dot;
+    final String label;
+
+    if (!active) {
+      dot = Colors.grey;
+      label = 'Ride ended';
+    } else if (sharing) {
+      dot = Colors.green;
+      label = 'Sharing live location';
+    } else {
+      dot = Colors.orange;
+      label = 'Getting your location...';
+    }
+
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.95),
+      elevation: 3,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.circle, size: 10, color: dot),
+            const SizedBox(width: 7),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _roleChip(bool driver) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: driver
+            ? Colors.deepPurple.withValues(alpha: 0.12)
+            : scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            driver ? Icons.directions_car_rounded : Icons.person_rounded,
+            size: 13,
+            color: driver ? Colors.deepPurple : scheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 4),
+          Text(
+            driver ? 'Driver' : 'Passenger',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: driver ? Colors.deepPurple : scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   // MEMBER CARD
@@ -500,11 +683,9 @@ class _RideScreenState extends State<RideScreen> {
         DateTime.now().difference(updatedAt).inSeconds < 60;
 
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('publicProfiles')
-          .doc(uid)
-          .snapshots(),
+      stream: _profileStream(uid),
       builder: (context, snapshot) {
+        final scheme = Theme.of(context).colorScheme;
         final profile = snapshot.data?.data();
 
         final name = profile?['displayName']?.toString() ??
@@ -514,114 +695,141 @@ class _RideScreenState extends State<RideScreen> {
 
         final photoURL = profile?['photoURL']?.toString();
 
+        final hasPhoto = photoURL != null && photoURL.isNotEmpty;
+
         return Container(
-          width: 170,
+          width: 200,
           margin: const EdgeInsets.only(right: 10),
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surface,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: isMe
-                  ? Theme.of(context).colorScheme.primary
-                  : Colors.grey.withValues(alpha: 0.2),
+          child: Material(
+            color: isMe
+                ? scheme.primaryContainer.withValues(alpha: 0.55)
+                : scheme.surface,
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(
+                color: isMe
+                    ? scheme.primary
+                    : scheme.outlineVariant,
+              ),
             ),
-          ),
-          child: InkWell(
-            onTap: () => _focusMember(uid),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => _focusMember(uid),
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    CircleAvatar(
-                      radius: 20,
-                      backgroundImage:
-                      photoURL != null && photoURL.isNotEmpty
-                          ? NetworkImage(photoURL)
-                          : null,
-                      child: photoURL == null || photoURL.isEmpty
-                          ? const Icon(Icons.person)
-                          : null,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
+                    Row(
+                      children: [
+                        Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            CircleAvatar(
+                              radius: 21,
+                              backgroundImage: hasPhoto
+                                  ? NetworkImage(photoURL)
+                                  : null,
+                              child: hasPhoto
+                                  ? null
+                                  : const Icon(Icons.person),
                             ),
-                          ),
-                          Text(
-                            isDriver ? 'Driver' : 'Passenger',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: isDriver
-                                  ? Colors.deepPurple
-                                  : Colors.grey,
+                            Positioned(
+                              right: -1,
+                              bottom: -1,
+                              child: Container(
+                                width: 13,
+                                height: 13,
+                                decoration: BoxDecoration(
+                                  color: isLive
+                                      ? Colors.green
+                                      : Colors.grey,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: scheme.surface,
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (_isDriver && !isDriver && active)
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        tooltip: 'Remove passenger',
-                        onPressed: () => _removeMember(uid, name),
-                        icon: const Icon(
-                          Icons.person_remove_alt_1,
-                          size: 19,
-                          color: Colors.red,
+                          ],
                         ),
-                      ),
-                  ],
-                ),
-                const Spacer(),
-                Row(
-                  children: [
-                    Icon(
-                      isLive ? Icons.circle : Icons.circle_outlined,
-                      size: 10,
-                      color: isLive ? Colors.green : Colors.grey,
-                    ),
-                    const SizedBox(width: 5),
-                    Text(
-                      isLive ? 'Live location' : 'Offline',
-                      style: const TextStyle(fontSize: 11),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment:
+                            CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                isMe ? '$name (You)' : name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 14,
+                                ),
+                              ),
+                              if (username.isNotEmpty)
+                                Text(
+                                  '@$username',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (_isDriver && !isDriver && active)
+                          SizedBox(
+                            width: 30,
+                            height: 30,
+                            child: IconButton(
+                              padding: EdgeInsets.zero,
+                              tooltip: 'Remove passenger',
+                              onPressed: () => _removeMember(uid, name),
+                              icon: Icon(
+                                Icons.person_remove_alt_1,
+                                size: 19,
+                                color: scheme.error,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                     const Spacer(),
-                    if (isMe)
-                      const Text(
-                        'You',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
+                    Row(
+                      children: [
+                        _roleChip(isDriver),
+                        const Spacer(),
+                        Text(
+                          isLive ? 'Live' : 'Offline',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: isLive
+                                ? Colors.green.shade700
+                                : scheme.onSurfaceVariant,
+                          ),
                         ),
-                      )
-                    else
-                      const Icon(Icons.my_location, size: 15),
+                        if (!isMe) ...[
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.my_location,
+                            size: 14,
+                            color: isLive
+                                ? scheme.primary
+                                : scheme.outline,
+                          ),
+                        ],
+                      ],
+                    ),
                   ],
                 ),
-                if (username.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 3),
-                    child: Text(
-                      '@$username',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Colors.grey,
-                      ),
-                    ),
-                  ),
-              ],
+              ),
             ),
           ),
         );
@@ -638,18 +846,42 @@ class _RideScreenState extends State<RideScreen> {
     return Marker(
       point: point,
       width: 110,
-      height: 65,
+      height: 70,
       child: Column(
         children: [
-          Icon(icon, color: color, size: 32),
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 2.5),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black26,
+                  blurRadius: 6,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Icon(icon, color: Colors.white, size: 18),
+          ),
+          const SizedBox(height: 3),
           Container(
             padding: const EdgeInsets.symmetric(
-              horizontal: 5,
+              horizontal: 7,
               vertical: 2,
             ),
             decoration: BoxDecoration(
               color: Colors.white,
-              borderRadius: BorderRadius.circular(5),
+              borderRadius: BorderRadius.circular(8),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black26,
+                  blurRadius: 4,
+                  offset: Offset(0, 1),
+                ),
+              ],
             ),
             child: Text(
               label,
@@ -661,6 +893,92 @@ class _RideScreenState extends State<RideScreen> {
                 fontWeight: FontWeight.bold,
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chatBubble(Map<String, dynamic> message) {
+    final scheme = Theme.of(context).colorScheme;
+    final isMe = message['senderId'] == _user.uid;
+    final time = _timeLabel(message['sentAt']);
+
+    return Align(
+      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: MediaQuery.of(context).size.width * 0.78,
+        ),
+        child: Container(
+          margin: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 3,
+          ),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+          decoration: BoxDecoration(
+            color: isMe
+                ? scheme.primaryContainer
+                : scheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(16),
+              topRight: const Radius.circular(16),
+              bottomLeft: Radius.circular(isMe ? 16 : 4),
+              bottomRight: Radius.circular(isMe ? 4 : 16),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (!isMe)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: Text(
+                    message['name']?.toString() ?? 'Member',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: scheme.primary,
+                    ),
+                  ),
+                ),
+              Text(
+                message['text']?.toString() ?? '',
+                style: const TextStyle(fontSize: 14.5),
+              ),
+              if (time.isNotEmpty)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      time,
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _centeredMessage(IconData icon, String text) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 36, color: scheme.outline),
+          const SizedBox(height: 8),
+          Text(
+            text,
+            style: TextStyle(color: scheme.onSurfaceVariant),
           ),
         ],
       ),
@@ -679,13 +997,44 @@ class _RideScreenState extends State<RideScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final data = _data;
 
     if (data == null) {
+      final missing = _notice != null;
+
       return Scaffold(
         appBar: AppBar(title: const Text('Ride')),
         body: Center(
-          child: Text(_notice ?? 'Loading ride...'),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (missing)
+                  Icon(
+                    Icons.route_outlined,
+                    size: 48,
+                    color: scheme.outline,
+                  )
+                else
+                  const CircularProgressIndicator(),
+                const SizedBox(height: 16),
+                Text(
+                  _notice ?? 'Loading ride...',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodyLarge,
+                ),
+                if (missing) ...[
+                  const SizedBox(height: 16),
+                  FilledButton.tonal(
+                    onPressed: () => Navigator.of(context).maybePop(),
+                    child: const Text('Go back'),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       );
     }
@@ -705,6 +1054,8 @@ class _RideScreenState extends State<RideScreen> {
     final endPoint = data['end'] is GeoPoint
         ? toLatLng(data['end'] as GeoPoint)
         : null;
+
+    final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
 
     final markers = <Marker>[
       if (endPoint != null)
@@ -739,7 +1090,31 @@ class _RideScreenState extends State<RideScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(data['title']?.toString() ?? 'Ride'),
+        titleSpacing: 0,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              data['title']?.toString() ?? 'Ride',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            Text(
+              active
+                  ? '${members.length} of $maxMembers members'
+                  : 'Ride ended',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.normal,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
         actions: [
           if (active && _isDriver)
             IconButton(
@@ -749,33 +1124,36 @@ class _RideScreenState extends State<RideScreen> {
             ),
 
           if (active && _isDriver)
-            TextButton(
-              onPressed: _endingRide ? null : _endRide,
-              child: _endingRide
-                  ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: scheme.error,
+                  backgroundColor:
+                  scheme.errorContainer.withValues(alpha: 0.5),
                 ),
-              )
-                  : const Text('End Ride'),
+                onPressed: _endingRide ? null : _endRide,
+                icon: _endingRide
+                    ? _appBarSpinner()
+                    : const Icon(Icons.stop_circle_outlined, size: 18),
+                label: const Text('End Ride'),
+              ),
             ),
 
           if (active && !_isDriver)
-            TextButton(
-              onPressed: _leavingRide ? null : _leaveRide,
-              child: _leavingRide
-                  ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: scheme.error,
+                  backgroundColor:
+                  scheme.errorContainer.withValues(alpha: 0.5),
                 ),
-              )
-                  : const Text(
-                'Leave',
-                style: TextStyle(color: Colors.red),
+                onPressed: _leavingRide ? null : _leaveRide,
+                icon: _leavingRide
+                    ? _appBarSpinner()
+                    : const Icon(Icons.logout_rounded, size: 18),
+                label: const Text('Leave'),
               ),
             ),
         ],
@@ -784,132 +1162,229 @@ class _RideScreenState extends State<RideScreen> {
       body: Column(
         children: [
           if (!active)
-            const MaterialBanner(
-              content: Text('This ride has ended.'),
-              leading: Icon(Icons.info_outline),
-              actions: [SizedBox.shrink()],
-            ),
-
-          if (_notice != null)
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.all(8),
-              color: Theme.of(context).colorScheme.errorContainer,
-              child: Text(_notice!),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 10,
+              ),
+              color: scheme.surfaceContainerHighest,
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.info_outline,
+                    size: 20,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text('This ride has ended.'),
+                  ),
+                ],
+              ),
             ),
+
+          AnimatedSize(
+            duration: const Duration(milliseconds: 200),
+            alignment: Alignment.topCenter,
+            child: _notice == null
+                ? const SizedBox(width: double.infinity)
+                : Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(14, 6, 4, 6),
+              color: scheme.errorContainer,
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.error_outline,
+                    size: 20,
+                    color: scheme.onErrorContainer,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      _notice!,
+                      style: TextStyle(
+                        color: scheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Dismiss',
+                    onPressed: _dismissNotice,
+                    icon: Icon(
+                      Icons.close,
+                      size: 18,
+                      color: scheme.onErrorContainer,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
 
           // MAP
           Expanded(
-            flex: 3,
-            child: FlutterMap(
-              mapController: _mapController,
-              options: MapOptions(
-                initialCameraFit: route.length >= 2
-                    ? CameraFit.coordinates(
-                  coordinates: route,
-                  padding: const EdgeInsets.all(40),
-                )
-                    : CameraFit.bounds(
-                  bounds: LatLngBounds(
-                    endPoint ?? const LatLng(21.1702, 72.8311),
-                    endPoint ?? const LatLng(21.1702, 72.8311),
-                  ),
-                  padding: const EdgeInsets.all(40),
-                ),
-                initialCenter: const LatLng(21.1702, 72.8311),
-                initialZoom: 12,
-              ),
+            flex: keyboardOpen ? 1 : 3,
+            child: Stack(
               children: [
-                TileLayer(
-                  urlTemplate:
-                  'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                  userAgentPackageName: 'com.pubsub.pubsub_chat',
+                FlutterMap(
+                  mapController: _mapController,
+                  options: MapOptions(
+                    initialCameraFit: route.length >= 2
+                        ? CameraFit.coordinates(
+                      coordinates: route,
+                      padding: const EdgeInsets.all(40),
+                    )
+                        : CameraFit.bounds(
+                      bounds: LatLngBounds(
+                        endPoint ?? const LatLng(21.1702, 72.8311),
+                        endPoint ?? const LatLng(21.1702, 72.8311),
+                      ),
+                      padding: const EdgeInsets.all(40),
+                    ),
+                    initialCenter: const LatLng(21.1702, 72.8311),
+                    initialZoom: 12,
+                  ),
+                  children: [
+                    TileLayer(
+                      urlTemplate:
+                      'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      userAgentPackageName: 'com.pubsub.pubsub_chat',
+                    ),
+
+                    if (route.length >= 2)
+                      PolylineLayer(
+                        polylines: [
+                          Polyline(
+                            points: route,
+                            strokeWidth: 5,
+                            color: Colors.indigo,
+                            borderStrokeWidth: 2,
+                            borderColor: Colors.white,
+                          ),
+                        ],
+                      ),
+
+                    MarkerLayer(markers: markers),
+
+                    const SimpleAttributionWidget(
+                      source: Text('OpenStreetMap contributors'),
+                    ),
+                  ],
                 ),
 
-                if (route.length >= 2)
-                  PolylineLayer(
-                    polylines: [
-                      Polyline(
-                        points: route,
-                        strokeWidth: 5,
-                        color: Colors.indigo,
+                Positioned(
+                  top: 10,
+                  left: 10,
+                  child: _statusPill(
+                    active: active,
+                    sharing: _myLocation != null,
+                  ),
+                ),
+
+                Positioned(
+                  right: 10,
+                  top: 10,
+                  child: Column(
+                    children: [
+                      _mapButton(
+                        icon: Icons.fit_screen_rounded,
+                        tooltip: 'Show full route',
+                        onPressed: () => _fitRoute(route, endPoint),
+                      ),
+                      const SizedBox(height: 8),
+                      _mapButton(
+                        icon: Icons.my_location,
+                        tooltip: 'Go to my location',
+                        onPressed: () => _focusMember(_user.uid),
                       ),
                     ],
                   ),
-
-                MarkerLayer(markers: markers),
-
-                const SimpleAttributionWidget(
-                  source: Text('OpenStreetMap contributors'),
                 ),
               ],
             ),
           ),
 
-          // MEMBER MANAGER
-          Container(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-            color: Theme.of(context).colorScheme.surfaceContainerLow,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Icon(Icons.groups_rounded),
-                    const SizedBox(width: 8),
-                    const Text(
-                      'Ride Members',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 15,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context)
-                            .colorScheme.primaryContainer,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        '${members.length}/$maxMembers',
-                        style: const TextStyle(
-                          fontSize: 12,
+          // MEMBER MANAGER (hidden while typing to give chat more room)
+          AnimatedSize(
+            duration: const Duration(milliseconds: 200),
+            alignment: Alignment.topCenter,
+            child: keyboardOpen
+                ? const SizedBox(width: double.infinity)
+                : Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerLow,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(0),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.groups_rounded),
+                      const SizedBox(width: 8),
+                      const Text(
+                        'Ride Members',
+                        style: TextStyle(
                           fontWeight: FontWeight.bold,
+                          fontSize: 15,
                         ),
                       ),
-                    ),
-                    const Spacer(),
-                    if (active && _isDriver)
-                      IconButton(
-                        tooltip: 'Invite members',
-                        onPressed: _invite,
-                        icon: const Icon(Icons.person_add_alt_1),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.primaryContainer,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          '${members.length}/$maxMembers',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
                       ),
-                  ],
-                ),
-
-                const SizedBox(height: 8),
-
-                SizedBox(
-                  height: 105,
-                  child: ListView.builder(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: members.length,
-                    itemBuilder: (context, index) {
-                      return _memberCard(
-                        members[index],
-                        driverId,
-                        active,
-                      );
-                    },
+                      const Spacer(),
+                      if (active && _isDriver)
+                        TextButton.icon(
+                          onPressed: _invite,
+                          icon: const Icon(
+                            Icons.person_add_alt_1,
+                            size: 18,
+                          ),
+                          label: const Text('Invite'),
+                        ),
+                    ],
                   ),
-                ),
-              ],
+
+                  const SizedBox(height: 8),
+
+                  SizedBox(
+                    height: 108,
+                    child: ListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: members.length,
+                      itemBuilder: (context, index) {
+                        return _memberCard(
+                          members[index],
+                          driverId,
+                          active,
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
 
@@ -923,17 +1398,14 @@ class _RideScreenState extends State<RideScreen> {
             ),
             child: Row(
               children: [
-                const Icon(Icons.chat_outlined),
+                const Icon(Icons.chat_bubble_outline_rounded, size: 20),
                 const SizedBox(width: 8),
                 const Text(
                   'Ride Chat',
                   style: TextStyle(fontWeight: FontWeight.bold),
                 ),
                 const Spacer(),
-                Text(
-                  _isDriver ? 'Driver' : 'Passenger',
-                  style: const TextStyle(color: Colors.grey),
-                ),
+                _roleChip(_isDriver),
               ],
             ),
           ),
@@ -943,20 +1415,17 @@ class _RideScreenState extends State<RideScreen> {
             flex: 2,
             child: StreamBuilder<
                 QuerySnapshot<Map<String, dynamic>>>(
-              stream: _ride
-                  .collection('messages')
-                  .orderBy('sentAt', descending: true)
-                  .limit(100)
-                  .snapshots(),
+              stream: _messagesStream,
               builder: (context, snapshot) {
-                if (snapshot.hasError) {
-                  return const Center(
-                    child: Text('Unable to load chat.'),
+                if (snapshot.hasError && !snapshot.hasData) {
+                  return _centeredMessage(
+                    Icons.cloud_off_outlined,
+                    'Unable to load chat.',
                   );
                 }
 
-                if (snapshot.connectionState ==
-                    ConnectionState.waiting) {
+                // Only show the spinner on the very first load.
+                if (!snapshot.hasData) {
                   return const Center(
                     child: CircularProgressIndicator(),
                   );
@@ -965,39 +1434,22 @@ class _RideScreenState extends State<RideScreen> {
                 final messages = snapshot.data?.docs ?? [];
 
                 if (messages.isEmpty) {
-                  return const Center(
-                    child: Text('No messages yet. Say hello!'),
+                  return _centeredMessage(
+                    Icons.waving_hand_outlined,
+                    'No messages yet. Say hello!',
                   );
                 }
 
                 return ListView.builder(
                   reverse: true,
+                  padding: const EdgeInsets.symmetric(vertical: 6),
                   itemCount: messages.length,
                   itemBuilder: (context, index) {
-                    final message = messages[index].data();
+                    final doc = messages[index];
 
-                    final isMe =
-                        message['senderId'] == _user.uid;
-
-                    return ListTile(
-                      dense: true,
-                      leading: CircleAvatar(
-                        radius: 16,
-                        child: Icon(
-                          isMe
-                              ? Icons.person
-                              : Icons.person_outline,
-                          size: 18,
-                        ),
-                      ),
-                      title: Text(
-                        message['text']?.toString() ?? '',
-                      ),
-                      subtitle: Text(
-                        isMe
-                            ? 'You'
-                            : message['name']?.toString() ?? 'Member',
-                      ),
+                    return KeyedSubtree(
+                      key: ValueKey(doc.id),
+                      child: _chatBubble(doc.data()),
                     );
                   },
                 );
@@ -1010,7 +1462,7 @@ class _RideScreenState extends State<RideScreen> {
             SafeArea(
               top: false,
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 8, 8),
+                padding: const EdgeInsets.fromLTRB(12, 4, 8, 8),
                 child: Row(
                   children: [
                     Expanded(
@@ -1018,15 +1470,28 @@ class _RideScreenState extends State<RideScreen> {
                         controller: _messageController,
                         textCapitalization:
                         TextCapitalization.sentences,
+                        textInputAction: TextInputAction.send,
+                        minLines: 1,
+                        maxLines: 3,
                         onSubmitted: (_) => _sendMessage(),
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           hintText: 'Write a message...',
-                          border: OutlineInputBorder(),
+                          filled: true,
+                          fillColor: scheme.surfaceContainerHighest,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 10,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(26),
+                            borderSide: BorderSide.none,
+                          ),
                         ),
                       ),
                     ),
                     const SizedBox(width: 6),
                     IconButton.filled(
+                      tooltip: 'Send',
                       onPressed: _sending ? null : _sendMessage,
                       icon: _sending
                           ? const SizedBox(
@@ -1036,11 +1501,16 @@ class _RideScreenState extends State<RideScreen> {
                           strokeWidth: 2,
                         ),
                       )
-                          : const Icon(Icons.send),
+                          : const Icon(Icons.send_rounded),
                     ),
                   ],
                 ),
               ),
+            )
+          else
+            const SafeArea(
+              top: false,
+              child: SizedBox(height: 4),
             ),
         ],
       ),
