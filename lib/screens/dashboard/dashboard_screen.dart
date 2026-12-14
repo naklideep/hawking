@@ -1,36 +1,94 @@
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import '../../providers/auth_provider.dart';
 import '../../providers/channel_provider.dart';
 import '../../models/channel_model.dart';
 import '../../widgets/custom_avatar.dart';
 
-class DashboardScreen extends StatelessWidget {
+class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
 
   @override
+  State<DashboardScreen> createState() => _DashboardScreenState();
+}
+
+class _DashboardScreenState extends State<DashboardScreen> {
+  Stream<List<ChannelModel>>? _channelsStream;
+  String? _streamOwnerId;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+
+    final user = context.read<AuthProvider>().userModel;
+
+    if (user == null) return;
+
+    if (_streamOwnerId != user.uid) {
+      _streamOwnerId = user.uid;
+
+      _channelsStream = context
+          .read<ChannelProvider>()
+          .getPublisherChannels(user.uid);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final auth = context.watch<AuthProvider>();
-    final channelProvider = context.watch<ChannelProvider>();
-    final user = auth.userModel;
+    final user = context.watch<AuthProvider>().userModel;
 
     if (user == null) {
-      return const Center(child: CircularProgressIndicator());
+      return const Center(
+        child: CircularProgressIndicator(),
+      );
+    }
+
+    final stream = _channelsStream;
+
+    if (stream == null) {
+      return const Center(
+        child: CircularProgressIndicator(),
+      );
     }
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Publisher Dashboard')),
+      appBar: AppBar(
+        title: const Text('Publisher Dashboard'),
+      ),
       body: StreamBuilder<List<ChannelModel>>(
-        stream: channelProvider.getPublisherChannels(user.uid),
+        stream: stream,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              !snapshot.hasData) {
+            return const Center(
+              child: CircularProgressIndicator(),
+            );
+          }
+
+          if (snapshot.hasError) {
+            return Center(
+              child: Text(
+                'Dashboard loading failed:\n${snapshot.error}',
+                textAlign: TextAlign.center,
+              ),
+            );
           }
 
           final channels = snapshot.data ?? [];
+
           final totalChannels = channels.length;
-          final totalSubscribers = channels.fold<int>(0, (sum, c) => sum + c.memberCount);
-          final totalMessages = channels.fold<int>(0, (sum, c) => sum + c.messageCount);
+
+          final totalSubscribers = channels.fold<int>(
+            0,
+                (sum, channel) => sum + channel.memberCount,
+          );
+
+          final totalMessages = channels.fold<int>(
+            0,
+                (sum, channel) => sum + channel.messageCount,
+          );
 
           return SingleChildScrollView(
             padding: const EdgeInsets.all(16),
@@ -40,8 +98,8 @@ class DashboardScreen extends StatelessWidget {
                 Text(
                   'Overview',
                   style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 const SizedBox(height: 16),
                 Row(
@@ -91,29 +149,46 @@ class DashboardScreen extends StatelessWidget {
                 Text(
                   'Your Channels',
                   style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 if (channels.isEmpty)
                   const Padding(
                     padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Center(child: Text('No channels created yet.')),
+                    child: Center(
+                      child: Text('No channels created yet.'),
+                    ),
                   )
                 else
                   ListView.separated(
                     shrinkWrap: true,
                     physics: const NeverScrollableScrollPhysics(),
                     itemCount: channels.length,
-                    separatorBuilder: (context, index) => const Divider(height: 1),
+                    separatorBuilder: (context, index) =>
+                    const Divider(height: 1),
                     itemBuilder: (context, index) {
-                      final ch = channels[index];
+                      final channel = channels[index];
+
                       return ListTile(
-                        leading: CustomAvatar(name: ch.name, imageUrl: ch.imageUrl),
-                        title: Text(ch.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-                        subtitle: Text('${ch.memberCount} subscribers · ${ch.messageCount} messages'),
+                        leading: CustomAvatar(
+                          name: channel.name,
+                          imageUrl: channel.imageUrl,
+                        ),
+                        title: Text(
+                          channel.name,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${channel.memberCount} subscribers · '
+                              '${channel.messageCount} messages',
+                        ),
                         trailing: Icon(
-                          ch.visibility == 'public' ? Icons.public : Icons.lock,
+                          channel.visibility == 'public'
+                              ? Icons.public
+                              : Icons.lock,
                           size: 18,
                         ),
                       );
@@ -148,7 +223,9 @@ class _StatCard extends StatelessWidget {
       color: color.withOpacity(0.1),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: color.withOpacity(0.3)),
+        side: BorderSide(
+          color: color.withOpacity(0.3),
+        ),
       ),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -160,16 +237,16 @@ class _StatCard extends StatelessWidget {
             Text(
               value,
               style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: color,
-                  ),
+                fontWeight: FontWeight.bold,
+                color: color,
+              ),
             ),
             const SizedBox(height: 4),
             Text(
               title,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
             ),
           ],
         ),

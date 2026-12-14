@@ -1,11 +1,16 @@
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+
 import '../../providers/auth_provider.dart';
 import '../../providers/channel_provider.dart';
+
 import '../../models/channel_model.dart';
 import '../../models/user_model.dart';
+
 import '../../widgets/custom_avatar.dart';
+
 import '../dashboard/dashboard_screen.dart';
 import '../profile/profile_screen.dart';
 
@@ -33,16 +38,29 @@ class _HomeScreenState extends State<HomeScreen> {
     final isPublisher = user.role == 'publisher';
 
     final pages = [
-      _ChannelsTab(user: user),
+      _ChannelsTab(
+        key: ValueKey('channels-${user.uid}'),
+        user: user,
+      ),
       if (isPublisher) const DashboardScreen(),
       const ProfileScreen(),
     ];
 
+    // Prevent an invalid index if the user's role changes.
+    final safeIndex = _currentIndex < pages.length ? _currentIndex : 0;
+
     return Scaffold(
-      body: pages[_currentIndex],
+      body: IndexedStack(
+        index: safeIndex,
+        children: pages,
+      ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _currentIndex,
-        onDestinationSelected: (idx) => setState(() => _currentIndex = idx),
+        selectedIndex: safeIndex,
+        onDestinationSelected: (idx) {
+          setState(() {
+            _currentIndex = idx;
+          });
+        },
         destinations: [
           const NavigationDestination(
             icon: Icon(Icons.forum_outlined),
@@ -62,25 +80,54 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
-      floatingActionButton: (_currentIndex == 0 && isPublisher)
+      floatingActionButton: safeIndex == 0 && isPublisher
           ? FloatingActionButton.extended(
-              onPressed: () => context.push('/create-channel'),
-              icon: const Icon(Icons.add),
-              label: const Text('New Channel'),
-            )
+        onPressed: () {
+          context.push('/create-channel');
+        },
+        icon: const Icon(Icons.add),
+        label: const Text('New Channel'),
+      )
           : null,
     );
   }
 }
 
-class _ChannelsTab extends StatelessWidget {
+class _ChannelsTab extends StatefulWidget {
   final UserModel user;
-  const _ChannelsTab({required this.user});
+
+  const _ChannelsTab({
+    super.key,
+    required this.user,
+  });
+
+  @override
+  State<_ChannelsTab> createState() => _ChannelsTabState();
+}
+
+class _ChannelsTabState extends State<_ChannelsTab> {
+  late Stream<List<ChannelModel>> _publicChannelsStream;
+  late Stream<List<ChannelModel>>? _publisherChannelsStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _initializeStreams();
+  }
+
+  void _initializeStreams() {
+    final provider = context.read<ChannelProvider>();
+
+    _publicChannelsStream = provider.getPublicChannels();
+
+    _publisherChannelsStream = widget.user.role == 'publisher'
+        ? provider.getPublisherChannels(widget.user.uid)
+        : null;
+  }
 
   @override
   Widget build(BuildContext context) {
-    final channelProvider = context.watch<ChannelProvider>();
-    final isPublisher = user.role == 'publisher';
+    final isPublisher = widget.user.role == 'publisher';
 
     return DefaultTabController(
       length: isPublisher ? 2 : 1,
@@ -89,36 +136,47 @@ class _ChannelsTab extends StatelessWidget {
           title: const Text('PubSub Chat'),
           actions: [
             IconButton(
+              icon: const Icon(Icons.directions_car),
+              tooltip: 'Rides',
+              onPressed: () {
+                context.push('/rides');
+              },
+            ),
+            IconButton(
               icon: const Icon(Icons.search),
-              onPressed: () => context.push('/search'),
+              tooltip: 'Search',
+              onPressed: () {
+                context.push('/search');
+              },
             ),
           ],
           bottom: isPublisher
               ? const TabBar(
-                  tabs: [
-                    Tab(text: 'My Channels'),
-                    Tab(text: 'Explore Public'),
-                  ],
-                )
+            tabs: [
+              Tab(text: 'My Channels'),
+              Tab(text: 'Explore Public'),
+            ],
+          )
               : null,
         ),
         body: isPublisher
             ? TabBarView(
-                children: [
-                  _ChannelListStream(
-                    stream: channelProvider.getPublisherChannels(user.uid),
-                    emptyMessage: "You haven't created any channels yet.\nTap '+ New Channel' to get started.",
-                  ),
-                  _ChannelListStream(
-                    stream: channelProvider.getPublicChannels(),
-                    emptyMessage: 'No public channels available.',
-                  ),
-                ],
-              )
+          children: [
+            _ChannelListStream(
+              stream: _publisherChannelsStream!,
+              emptyMessage:
+              "You haven't created any channels yet.\nTap '+ New Channel' to get started.",
+            ),
+            _ChannelListStream(
+              stream: _publicChannelsStream,
+              emptyMessage: 'No public channels available.',
+            ),
+          ],
+        )
             : _ChannelListStream(
-                stream: channelProvider.getPublicChannels(),
-                emptyMessage: 'No public channels available right now.',
-              ),
+          stream: _publicChannelsStream,
+          emptyMessage: 'No public channels available right now.',
+        ),
       ),
     );
   }
@@ -138,25 +196,42 @@ class _ChannelListStream extends StatelessWidget {
     return StreamBuilder<List<ChannelModel>>(
       stream: stream,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
+          return const Center(
+            child: CircularProgressIndicator(),
+          );
         }
 
         if (snapshot.hasError) {
-          return Center(child: Text('Error: ${snapshot.error}'));
+          debugPrint('CHANNEL STREAM ERROR: ${snapshot.error}');
+          debugPrint('CHANNEL STACK TRACE: ${snapshot.stackTrace}');
+
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Text(
+                'Channel loading failed:\n${snapshot.error}',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          );
         }
 
         final channels = snapshot.data ?? [];
+
         if (channels.isEmpty) {
           return Center(
             child: Padding(
-              padding: const EdgeInsets.all(24.0),
+              padding: const EdgeInsets.all(24),
               child: Text(
                 emptyMessage,
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurfaceVariant,
+                ),
               ),
             ),
           );
@@ -165,9 +240,12 @@ class _ChannelListStream extends StatelessWidget {
         return ListView.separated(
           padding: const EdgeInsets.symmetric(vertical: 8),
           itemCount: channels.length,
-          separatorBuilder: (context, index) => const Divider(height: 1),
+          separatorBuilder: (context, index) {
+            return const Divider(height: 1);
+          },
           itemBuilder: (context, index) {
             final channel = channels[index];
+
             return ListTile(
               leading: CustomAvatar(
                 name: channel.name,
@@ -176,7 +254,9 @@ class _ChannelListStream extends StatelessWidget {
               ),
               title: Text(
                 channel.name,
-                style: const TextStyle(fontWeight: FontWeight.bold),
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                ),
               ),
               subtitle: Text(
                 channel.description,
@@ -190,18 +270,27 @@ class _ChannelListStream extends StatelessWidget {
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(Icons.people_outline, size: 14),
+                      const Icon(
+                        Icons.people_outline,
+                        size: 14,
+                      ),
                       const SizedBox(width: 4),
                       Text('${channel.memberCount}'),
                     ],
                   ),
                   if (channel.visibility == 'private') ...[
                     const SizedBox(height: 4),
-                    const Icon(Icons.lock, size: 14, color: Colors.orange),
+                    const Icon(
+                      Icons.lock,
+                      size: 14,
+                      color: Colors.orange,
+                    ),
                   ],
                 ],
               ),
-              onTap: () => context.push('/channel/${channel.id}'),
+              onTap: () {
+                context.push('/channel/${channel.id}');
+              },
             );
           },
         );

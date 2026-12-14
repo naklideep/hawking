@@ -11,7 +11,8 @@ import '../services/notification_service.dart';
 
 class AuthProvider with ChangeNotifier {
   final AuthService _authService = AuthService();
-  final NotificationService _notificationService = NotificationService();
+  final NotificationService _notificationService =
+  NotificationService();
 
   UserModel? _userModel;
   bool _isLoading = true;
@@ -21,6 +22,9 @@ class AuthProvider with ChangeNotifier {
   StreamSubscription<UserModel?>? _userSub;
 
   bool _disposed = false;
+
+  // Prevent duplicate notification initialization.
+  String? _notificationsInitializedForUid;
 
   UserModel? get userModel => _userModel;
   bool get isLoading => _isLoading;
@@ -50,13 +54,17 @@ class AuthProvider with ChangeNotifier {
               '${user == null ? "SIGNED OUT" : "SIGNED IN"}',
         );
 
+        // Cancel the previous profile listener.
         _userSub?.cancel();
+        _userSub = null;
 
         if (user != null) {
           debugPrint('[AUTH STATE] Fetching user profile...');
 
           _userSub = _authService.streamUserProfile(user.uid).listen(
                 (profile) {
+              if (_disposed) return;
+
               debugPrint(
                 '[PROFILE STREAM] Profile received: '
                     '${profile == null ? "NULL" : "AVAILABLE"}',
@@ -66,7 +74,10 @@ class AuthProvider with ChangeNotifier {
               _setLoading(false);
 
               if (profile != null) {
-                debugPrint('[PROFILE STREAM] Profile loaded successfully');
+                debugPrint(
+                  '[PROFILE STREAM] Profile loaded successfully',
+                );
+
                 _initializeNotifications(profile.uid);
               } else {
                 debugPrint(
@@ -75,10 +86,14 @@ class AuthProvider with ChangeNotifier {
               }
             },
             onError: (error, stackTrace) {
+              if (_disposed) return;
+
               debugPrint('[PROFILE STREAM] ERROR: $error');
               debugPrint('[PROFILE STREAM] STACK: $stackTrace');
 
-              _errorMessage = 'Unable to load user profile: $error';
+              _errorMessage =
+              'Unable to load user profile: $error';
+
               _setLoading(false);
             },
           );
@@ -86,10 +101,15 @@ class AuthProvider with ChangeNotifier {
           debugPrint('[AUTH STATE] User signed out');
 
           _userModel = null;
+          _notificationsInitializedForUid = null;
+          _errorMessage = null;
+
           _setLoading(false);
         }
       },
       onError: (error, stackTrace) {
+        if (_disposed) return;
+
         debugPrint('[AUTH STATE] ERROR: $error');
         debugPrint('[AUTH STATE] STACK: $stackTrace');
 
@@ -104,6 +124,17 @@ class AuthProvider with ChangeNotifier {
   // ============================================================
 
   Future<void> _initializeNotifications(String uid) async {
+    // Avoid initializing notifications repeatedly for the same user.
+    if (_notificationsInitializedForUid == uid) {
+      debugPrint(
+        '[NOTIFICATIONS] Already initialized for this user. Skipping.',
+      );
+      return;
+    }
+
+    // Set before awaiting to prevent simultaneous duplicate calls.
+    _notificationsInitializedForUid = uid;
+
     try {
       debugPrint('[NOTIFICATIONS] Initializing notifications...');
 
@@ -111,6 +142,11 @@ class AuthProvider with ChangeNotifier {
 
       debugPrint('[NOTIFICATIONS] Initialization completed');
     } catch (e, stackTrace) {
+      // Allow retry if initialization fails.
+      if (_notificationsInitializedForUid == uid) {
+        _notificationsInitializedForUid = null;
+      }
+
       debugPrint('[NOTIFICATIONS] ERROR: $e');
       debugPrint('[NOTIFICATIONS] STACK: $stackTrace');
     }
@@ -138,8 +174,10 @@ class AuthProvider with ChangeNotifier {
       );
 
       debugPrint('[LOGIN] Firebase sign-in completed');
-      debugPrint('[LOGIN] Current Firebase user exists: '
-          '${FirebaseAuth.instance.currentUser != null}');
+      debugPrint(
+        '[LOGIN] Current Firebase user exists: '
+            '${FirebaseAuth.instance.currentUser != null}',
+      );
 
       _setLoading(false);
 
@@ -154,7 +192,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[LOGIN] Stack: $stackTrace');
 
       _errorMessage = _getFirebaseErrorMessage(e.code);
-
       _setLoading(false);
 
       debugPrint('[LOGIN] User-friendly error: $_errorMessage');
@@ -166,7 +203,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[LOGIN] STACK TRACE: $stackTrace');
 
       _errorMessage = 'Login failed: $e';
-
       _setLoading(false);
 
       debugPrint('========== LOGIN END ==========\n');
@@ -261,7 +297,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[REGISTER] Stack: $stackTrace');
 
       _errorMessage = _getFirebaseErrorMessage(e.code);
-
       _setLoading(false);
 
       return false;
@@ -270,7 +305,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[REGISTER] STACK: $stackTrace');
 
       _errorMessage = 'Registration failed: $e';
-
       _setLoading(false);
 
       return false;
@@ -300,7 +334,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[RESET PASSWORD] Stack: $stackTrace');
 
       _errorMessage = _getFirebaseErrorMessage(e.code);
-
       _setLoading(false);
 
       return false;
@@ -309,7 +342,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[RESET PASSWORD] STACK: $stackTrace');
 
       _errorMessage = 'Password reset failed: $e';
-
       _setLoading(false);
 
       return false;
@@ -349,7 +381,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[PROFILE UPDATE] Stack: $stackTrace');
 
       _errorMessage = _getFirebaseErrorMessage(e.code);
-
       _setLoading(false);
 
       return false;
@@ -358,7 +389,6 @@ class AuthProvider with ChangeNotifier {
       debugPrint('[PROFILE UPDATE] STACK: $stackTrace');
 
       _errorMessage = 'Profile update failed: $e';
-
       _setLoading(false);
 
       return false;

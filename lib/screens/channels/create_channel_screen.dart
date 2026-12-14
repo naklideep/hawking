@@ -1,6 +1,8 @@
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+
 import '../../providers/auth_provider.dart';
 import '../../providers/channel_provider.dart';
 import '../../utils/helpers.dart';
@@ -32,41 +34,72 @@ class _CreateChannelScreenState extends State<CreateChannelScreen> {
   }
 
   Future<void> _handleCreate() async {
+    if (_isLoading) return;
+
     if (!_formKey.currentState!.validate()) return;
 
     final user = context.read<AuthProvider>().userModel;
-    if (user == null) return;
+
+    if (user == null) {
+      Helpers.showSnackBar(
+        context,
+        'Please log in to create a channel.',
+        isError: true,
+      );
+      return;
+    }
 
     setState(() => _isLoading = true);
 
-    final channelProvider = context.read<ChannelProvider>();
-    final channelId = await channelProvider.createChannel(
-      name: _nameController.text.trim(),
-      description: _descController.text.trim(),
-      ownerId: user.uid,
-      ownerName: user.displayName,
-      visibility: _visibility,
-      subscriberMessagingEnabled: _subscriberMessaging,
-    );
+    try {
+      final channelProvider = context.read<ChannelProvider>();
 
-    setState(() => _isLoading = false);
-
-    if (channelId != null && mounted) {
-      Helpers.showSnackBar(context, 'Channel created successfully!');
-      context.replace('/channel/$channelId');
-    } else if (mounted) {
-      Helpers.showSnackBar(
-        context,
-        channelProvider.errorMessage ?? 'Failed to create channel',
-        isError: true,
+      final channelId = await channelProvider.createChannel(
+        name: _nameController.text.trim(),
+        description: _descController.text.trim(),
+        ownerId: user.uid,
+        ownerName: user.displayName,
+        visibility: _visibility,
+        subscriberMessagingEnabled: _subscriberMessaging,
       );
+
+      if (!mounted) return;
+
+      if (channelId != null) {
+        Helpers.showSnackBar(
+          context,
+          'Channel created successfully!',
+        );
+
+        context.replace('/channel/$channelId');
+      } else {
+        Helpers.showSnackBar(
+          context,
+          channelProvider.errorMessage ?? 'Failed to create channel',
+          isError: true,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        Helpers.showSnackBar(
+          context,
+          'Failed to create channel. Please try again.',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Create Channel')),
+      appBar: AppBar(
+        title: const Text('Create Channel'),
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(24.0),
         child: Form(
@@ -93,19 +126,23 @@ class _CreateChannelScreenState extends State<CreateChannelScreen> {
               const SizedBox(height: 24),
               SegmentedButton<String>(
                 segments: const [
-                  ButtonSegment(
+                  ButtonSegment<String>(
                     value: 'public',
                     label: Text('Public'),
                     icon: Icon(Icons.public),
                   ),
-                  ButtonSegment(
+                  ButtonSegment<String>(
                     value: 'private',
                     label: Text('Private'),
                     icon: Icon(Icons.lock_outline),
                   ),
                 ],
                 selected: {_visibility},
-                onSelectionChanged: (set) => setState(() => _visibility = set.first),
+                onSelectionChanged: (selection) {
+                  setState(() {
+                    _visibility = selection.first;
+                  });
+                },
               ),
               const SizedBox(height: 16),
               SwitchListTile(
@@ -114,7 +151,11 @@ class _CreateChannelScreenState extends State<CreateChannelScreen> {
                   'If turned off, only publishers can post announcements.',
                 ),
                 value: _subscriberMessaging,
-                onChanged: (val) => setState(() => _subscriberMessaging = val),
+                onChanged: (value) {
+                  setState(() {
+                    _subscriberMessaging = value;
+                  });
+                },
               ),
               const SizedBox(height: 32),
               CustomButton(
