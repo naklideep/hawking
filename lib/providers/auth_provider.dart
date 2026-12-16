@@ -15,6 +15,7 @@ class AuthProvider with ChangeNotifier {
   NotificationService();
 
   UserModel? _userModel;
+
   bool _isLoading = true;
   String? _errorMessage;
 
@@ -22,8 +23,6 @@ class AuthProvider with ChangeNotifier {
   StreamSubscription<UserModel?>? _userSub;
 
   bool _disposed = false;
-
-  // Prevent duplicate notification initialization.
   String? _notificationsInitializedForUid;
 
   UserModel? get userModel => _userModel;
@@ -40,50 +39,49 @@ class AuthProvider with ChangeNotifier {
     _init();
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // AUTH STATE INITIALIZATION
-  // ============================================================
+  // ------------------------------------------------------------
 
   void _init() {
     debugPrint('[AUTH PROVIDER] Listening to Firebase auth state...');
 
     _authStateSub = _authService.authStateChanges.listen(
           (User? user) {
+        if (_disposed) return;
+
         debugPrint(
-          '[AUTH STATE] Firebase auth changed: '
-              '${user == null ? "SIGNED OUT" : "SIGNED IN"}',
+          '[AUTH STATE] ${user == null ? "SIGNED OUT" : "SIGNED IN"}',
         );
 
-        // Cancel the previous profile listener.
         _userSub?.cancel();
         _userSub = null;
 
         if (user != null) {
-          debugPrint('[AUTH STATE] Fetching user profile...');
+          debugPrint('[AUTH STATE] Loading profile...');
 
-          _userSub = _authService.streamUserProfile(user.uid).listen(
+          _userSub = _authService
+              .streamUserProfile(user.uid)
+              .listen(
                 (profile) {
               if (_disposed) return;
 
               debugPrint(
-                '[PROFILE STREAM] Profile received: '
-                    '${profile == null ? "NULL" : "AVAILABLE"}',
+                '[PROFILE STREAM] '
+                    '${profile == null ? "PROFILE MISSING" : "PROFILE AVAILABLE"}',
               );
 
               _userModel = profile;
-              _setLoading(false);
 
               if (profile != null) {
-                debugPrint(
-                  '[PROFILE STREAM] Profile loaded successfully',
-                );
-
+                _errorMessage = null;
                 _initializeNotifications(profile.uid);
               } else {
-                debugPrint(
-                  '[PROFILE STREAM] WARNING: User profile is null',
-                );
+                _errorMessage =
+                'Your account profile could not be found.';
               }
+
+              _setLoading(false);
             },
             onError: (error, stackTrace) {
               if (_disposed) return;
@@ -91,15 +89,13 @@ class AuthProvider with ChangeNotifier {
               debugPrint('[PROFILE STREAM] ERROR: $error');
               debugPrint('[PROFILE STREAM] STACK: $stackTrace');
 
-              _errorMessage =
-              'Unable to load user profile: $error';
+              _userModel = null;
+              _errorMessage = _getProfileErrorMessage(error);
 
               _setLoading(false);
             },
           );
         } else {
-          debugPrint('[AUTH STATE] User signed out');
-
           _userModel = null;
           _notificationsInitializedForUid = null;
           _errorMessage = null;
@@ -119,30 +115,24 @@ class AuthProvider with ChangeNotifier {
     );
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // NOTIFICATION INITIALIZATION
-  // ============================================================
+  // ------------------------------------------------------------
 
   Future<void> _initializeNotifications(String uid) async {
-    // Avoid initializing notifications repeatedly for the same user.
     if (_notificationsInitializedForUid == uid) {
-      debugPrint(
-        '[NOTIFICATIONS] Already initialized for this user. Skipping.',
-      );
       return;
     }
 
-    // Set before awaiting to prevent simultaneous duplicate calls.
     _notificationsInitializedForUid = uid;
 
     try {
-      debugPrint('[NOTIFICATIONS] Initializing notifications...');
+      debugPrint('[NOTIFICATIONS] Initializing for $uid...');
 
       await _notificationService.initialize(uid);
 
       debugPrint('[NOTIFICATIONS] Initialization completed');
     } catch (e, stackTrace) {
-      // Allow retry if initialization fails.
       if (_notificationsInitializedForUid == uid) {
         _notificationsInitializedForUid = null;
       }
@@ -152,72 +142,75 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // LOGIN
-  // ============================================================
+  // ------------------------------------------------------------
 
   Future<bool> login(String email, String password) async {
-    debugPrint('\n========== AUTH PROVIDER LOGIN ==========');
-    debugPrint('[LOGIN] Login method called');
-    debugPrint('[LOGIN] Email: $email');
-    debugPrint('[LOGIN] Password length: ${password.length}');
+    debugPrint('[LOGIN] Login started');
 
     try {
       _errorMessage = null;
       _setLoading(true);
 
-      debugPrint('[LOGIN] Calling AuthService.signIn...');
-
+      final profile =
       await _authService.signInWithEmailAndPassword(
         email: email,
         password: password,
       );
 
-      debugPrint('[LOGIN] Firebase sign-in completed');
-      debugPrint(
-        '[LOGIN] Current Firebase user exists: '
-            '${FirebaseAuth.instance.currentUser != null}',
-      );
+      if (profile == null) {
+        throw Exception('User profile could not be loaded.');
+      }
+
+      if (_disposed) return false;
+
+      _userModel = profile;
+      _errorMessage = null;
+
+      // The auth-state listener also loads the live profile.
+      _initializeNotifications(profile.uid);
 
       _setLoading(false);
 
-      debugPrint('[LOGIN] SUCCESS');
-      debugPrint('========== LOGIN END ==========\n');
-
+      debugPrint('[LOGIN] Successful');
       return true;
     } on FirebaseAuthException catch (e, stackTrace) {
-      debugPrint('[LOGIN] FIREBASE AUTH ERROR');
-      debugPrint('[LOGIN] Code: ${e.code}');
+      debugPrint('[LOGIN] Firebase Auth error: ${e.code}');
       debugPrint('[LOGIN] Message: ${e.message}');
       debugPrint('[LOGIN] Stack: $stackTrace');
 
       _errorMessage = _getFirebaseErrorMessage(e.code);
       _setLoading(false);
 
-      debugPrint('[LOGIN] User-friendly error: $_errorMessage');
-      debugPrint('========== LOGIN END ==========\n');
-
       return false;
     } catch (e, stackTrace) {
-      debugPrint('[LOGIN] UNKNOWN ERROR: $e');
-      debugPrint('[LOGIN] STACK TRACE: $stackTrace');
+      debugPrint('[LOGIN] ERROR: $e');
+      debugPrint('[LOGIN] STACK: $stackTrace');
 
-      _errorMessage = 'Login failed: $e';
+      _errorMessage = _getProfileErrorMessage(e);
+
+      // A profile failure can happen after Firebase has signed in.
+      // Sign out to avoid leaving a partially authenticated session.
+      if (_authService.currentUser != null &&
+          _userModel == null) {
+        try {
+          await _authService.signOut();
+        } catch (signOutError) {
+          debugPrint('[LOGIN] Sign-out after failure: $signOutError');
+        }
+      }
+
       _setLoading(false);
-
-      debugPrint('========== LOGIN END ==========\n');
-
       return false;
     }
   }
 
-  // ============================================================
-  // FIREBASE ERROR MESSAGES
-  // ============================================================
+  // ------------------------------------------------------------
+  // ERROR MESSAGES
+  // ------------------------------------------------------------
 
   String _getFirebaseErrorMessage(String code) {
-    debugPrint('[AUTH ERROR HANDLER] Processing code: $code');
-
     switch (code) {
       case 'invalid-email':
         return 'The email address is invalid.';
@@ -257,9 +250,33 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  // ============================================================
+  String _getProfileErrorMessage(Object error) {
+    final message = error.toString();
+
+    if (message.contains('permission-denied')) {
+      return 'You signed in, but access to your user profile was denied. '
+          'Please check your account permissions.';
+    }
+
+    if (message.contains('unavailable') ||
+        message.contains('network')) {
+      return 'Unable to load your profile. Check your internet connection.';
+    }
+
+    if (message.contains('suspended')) {
+      return 'Your account has been suspended. Please contact support.';
+    }
+
+    if (message.contains('could not be found')) {
+      return message.replaceFirst('Exception: ', '');
+    }
+
+    return 'Unable to load your account profile. Please try again.';
+  }
+
+  // ------------------------------------------------------------
   // REGISTER
-  // ============================================================
+  // ------------------------------------------------------------
 
   Future<bool> register({
     required String email,
@@ -268,12 +285,6 @@ class AuthProvider with ChangeNotifier {
     required String username,
     required String requestedRole,
   }) async {
-    debugPrint('\n========== REGISTER DEBUG ==========');
-    debugPrint('[REGISTER] Starting registration...');
-    debugPrint('[REGISTER] Email: $email');
-    debugPrint('[REGISTER] Username: $username');
-    debugPrint('[REGISTER] Requested role: $requestedRole');
-
     try {
       _errorMessage = null;
       _setLoading(true);
@@ -286,14 +297,10 @@ class AuthProvider with ChangeNotifier {
         requestedRole: requestedRole,
       );
 
-      debugPrint('[REGISTER] Registration completed');
-
       _setLoading(false);
-
       return true;
     } on FirebaseAuthException catch (e, stackTrace) {
       debugPrint('[REGISTER] Firebase error: ${e.code}');
-      debugPrint('[REGISTER] Message: ${e.message}');
       debugPrint('[REGISTER] Stack: $stackTrace');
 
       _errorMessage = _getFirebaseErrorMessage(e.code);
@@ -311,23 +318,18 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // RESET PASSWORD
-  // ============================================================
+  // ------------------------------------------------------------
 
   Future<bool> resetPassword(String email) async {
-    debugPrint('[RESET PASSWORD] Requested for: $email');
-
     try {
       _errorMessage = null;
       _setLoading(true);
 
       await _authService.sendPasswordResetEmail(email);
 
-      debugPrint('[RESET PASSWORD] Email sent successfully');
-
       _setLoading(false);
-
       return true;
     } on FirebaseAuthException catch (e, stackTrace) {
       debugPrint('[RESET PASSWORD] Firebase error: ${e.code}');
@@ -348,20 +350,14 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // UPDATE PROFILE
-  // ============================================================
+  // ------------------------------------------------------------
 
   Future<bool> updateProfile({
     required String displayName,
     File? newProfileImage,
   }) async {
-    debugPrint('[PROFILE UPDATE] Starting...');
-    debugPrint('[PROFILE UPDATE] Display name: $displayName');
-    debugPrint(
-      '[PROFILE UPDATE] New image: ${newProfileImage != null}',
-    );
-
     try {
       _errorMessage = null;
       _setLoading(true);
@@ -371,10 +367,7 @@ class AuthProvider with ChangeNotifier {
         newProfileImage: newProfileImage,
       );
 
-      debugPrint('[PROFILE UPDATE] Completed successfully');
-
       _setLoading(false);
-
       return true;
     } on FirebaseAuthException catch (e, stackTrace) {
       debugPrint('[PROFILE UPDATE] Firebase error: ${e.code}');
@@ -395,28 +388,25 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // LOGOUT
-  // ============================================================
+  // ------------------------------------------------------------
 
   Future<void> logout() async {
     debugPrint('[LOGOUT] Logging out...');
 
-    try {
-      await _authService.signOut();
+    await _authService.signOut();
 
-      debugPrint('[LOGOUT] Firebase sign-out completed');
-    } catch (e, stackTrace) {
-      debugPrint('[LOGOUT] ERROR: $e');
-      debugPrint('[LOGOUT] STACK: $stackTrace');
+    _userModel = null;
+    _notificationsInitializedForUid = null;
+    _errorMessage = null;
 
-      rethrow;
-    }
+    _setLoading(false);
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // LOADING STATE
-  // ============================================================
+  // ------------------------------------------------------------
 
   void _setLoading(bool value) {
     _isLoading = value;
@@ -426,9 +416,9 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  // ============================================================
+  // ------------------------------------------------------------
   // DISPOSE
-  // ============================================================
+  // ------------------------------------------------------------
 
   @override
   void dispose() {

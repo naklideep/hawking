@@ -1,0 +1,14 @@
+﻿[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.pubsub.pubsub_chat",
+      "sha256_cert_fingerprints": [
+        "F7:5A:AB:E5:14:C6:F3:97:90:D1:A0:8C:F7:D7:34:36:75:DC:D0:3D:58:20:40:3F:E0:37:26:72:1F:02:C8:F7"
+      ]
+    }
+  }
+]

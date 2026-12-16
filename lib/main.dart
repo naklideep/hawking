@@ -4,20 +4,32 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:provider/provider.dart';
 import 'package:go_router/go_router.dart';
 
+// Firebase configuration
 import 'firebase_options.dart';
+
+// App configuration
 import 'config/theme.dart';
 
+// Providers
 import 'providers/auth_provider.dart';
 import 'providers/channel_provider.dart';
 
+// Router
 import 'router/app_router.dart';
+
+// Firebase Cloud Messaging
+import 'services/fcm_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Initialize Firebase
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
+
+  // Initialize Firebase Cloud Messaging
+  await FcmService.initialize();
 
   runApp(const PubSubApp());
 }
@@ -42,7 +54,7 @@ class PubSubApp extends StatelessWidget {
 }
 
 class _AppRouterHost extends StatefulWidget {
-  const _AppRouterHost();
+  const _AppRouterHost({super.key});
 
   @override
   State<_AppRouterHost> createState() => _AppRouterHostState();

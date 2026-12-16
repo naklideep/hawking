@@ -1,5 +1,7 @@
 import 'dart:async';
 
+
+import '../../services/user_search_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +10,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'pickup_point_picker_screen.dart';
 
 import '../../providers/auth_provider.dart';
 import '../../services/ride_service.dart';
@@ -38,14 +41,390 @@ class _RideScreenState extends State<RideScreen> {
   StreamSubscription? _rideSub;
   StreamSubscription? _gpsSub;
   StreamSubscription? _locationSub;
+  StreamSubscription? _pickupsSub;
+
+  final Map<String, Map<String, dynamic>> _pickupPoints = {};
+  final Set<String> _proximityChecksInProgress = {};
+
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _notificationsStream =
+  _ride.collection('notifications')
+      .where('recipientId', isEqualTo: _user.uid)
+      .snapshots();
 
   Map<String, dynamic>? _data;
   Map<String, Map<String, dynamic>> _others = {};
 
   LatLng? _myLocation;
+  final UserSearchService _userSearchService = UserSearchService();
 
+  final TextEditingController _userSearchController =
+  TextEditingController();
+
+  bool _searchingUsers = false;
+  bool _sendingInvite = false;
+
+  List<Map<String, dynamic>> _searchResults = [];
+  String? _searchError;
   String? _notice;
+  Future<void> _choosePickupPoint() async {
+    if (_isDriver || _data?['active'] != true) return;
 
+    final pickupRef = _ride.collection('pickups').doc(_user.uid);
+
+    try {
+      final existing = await pickupRef.get();
+      LatLng? initialPoint;
+      final savedPoint = existing.data()?['point'];
+
+      if (savedPoint is GeoPoint) {
+        initialPoint = toLatLng(savedPoint);
+      }
+
+      if (!mounted) return;
+
+      final selectedPoint = await Navigator.push<LatLng>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PickupPointPickerScreen(
+            initialPoint: initialPoint,
+          ),
+        ),
+      );
+
+      if (selectedPoint == null || !mounted) return;
+
+      final rideSnapshot = await _ride.get();
+      final rideData = rideSnapshot.data();
+      final members = (rideData?['memberIds'] as List? ?? [])
+          .map((id) => id.toString())
+          .toList();
+
+      if (rideData?['active'] != true ||
+          !members.contains(_user.uid)) {
+        throw Exception('You are no longer a member of this ride.');
+      }
+
+      final driverId = rideData?['driverId']?.toString();
+      if (driverId == null || driverId.isEmpty) {
+        throw Exception('Ride driver information is missing.');
+      }
+
+      await pickupRef.set({
+        'point': toGeo(selectedPoint),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+
+      final savedPickup = await pickupRef.get();
+      final updatedAt = savedPickup.data()?['updatedAt'];
+      if (updatedAt is! Timestamp) {
+        _show('Pickup saved, but its version could not be verified.');
+        return;
+      }
+
+      final start = rideData?['start'];
+      final end = rideData?['end'];
+      if (start is! GeoPoint || end is! GeoPoint) {
+        _show('Pickup saved. Route information is unavailable.');
+        return;
+      }
+
+      final rideService = RideService();
+      final route = await rideService.fetchRoute(
+        toLatLng(start),
+        toLatLng(end),
+      );
+
+      if (route == null || route.length < 2) {
+        _show('Pickup saved. Unable to calculate the road route.');
+        return;
+      }
+
+      final distanceMeters = distanceToRouteMeters(selectedPoint, route);
+      if (!distanceMeters.isFinite) {
+        _show('Pickup saved. Unable to check route distance.');
+        return;
+      }
+
+      if (distanceMeters > 500) {
+        await rideService.createPickupNotification(
+          rideId: widget.rideId,
+          type: 'pickup_off_route',
+          recipientId: driverId,
+          senderId: _user.uid,
+          passengerId: _user.uid,
+          message: 'Passenger pickup point is '
+              '${distanceMeters.round()} metres away from the planned route.',
+          distanceMeters: distanceMeters,
+          pickupVersion: updatedAt.millisecondsSinceEpoch,
+        );
+
+        _show('Pickup saved. Driver notified: '
+            '${distanceMeters.round()}m from the route.');
+      } else {
+        _show('Pickup saved! Your point is within 500m of the route.');
+      }
+    } catch (e) {
+      _show('Unable to save or check pickup point: $e');
+    }
+  }
+// SEARCH REGISTERED USERS
+  Future<void> _searchRegisteredUsers(String query) async {
+    if (query.trim().isEmpty) {
+      if (!mounted) return;
+
+      setState(() {
+        _searchResults = [];
+        _searchError = null;
+      });
+      return;
+    }
+
+    setState(() {
+      _searchingUsers = true;
+      _searchError = null;
+    });
+
+    try {
+      final users = await _userSearchService.searchUsers(
+        query: query,
+        currentUserId: _user.uid,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        _searchResults = users;
+        _searchingUsers = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+
+      setState(() {
+        _searchError = error.toString();
+        _searchingUsers = false;
+      });
+    }
+  }
+
+// SEND INVITATION TO A REGISTERED USER
+
+  Future<void> _sendUserInvitation(
+      Map<String, dynamic> user,
+      ) async {
+    if (!_isDriver || _data?['active'] != true) return;
+
+    final recipientId = user['uid']?.toString();
+
+    if (recipientId == null || recipientId.isEmpty) {
+      _show('Invalid user.');
+      return;
+    }
+
+    if (_memberIds.contains(recipientId)) {
+      _show('This user is already a ride member.');
+      return;
+    }
+
+    final maxMembers =
+        (_data?['maxMembers'] as num?)?.toInt() ?? 4;
+
+    if (_memberIds.length >= maxMembers) {
+      _show('This ride is already full.');
+      return;
+    }
+
+    setState(() => _sendingInvite = true);
+
+    try {
+      await RideService().sendInvitation(
+        rideId: widget.rideId,
+        driverId: _user.uid,
+        driverName: _user.displayName ?? 'Driver',
+        recipientId: recipientId,
+        recipientName:
+        user['displayName']?.toString() ?? 'Passenger',
+      );
+
+      if (!mounted) return;
+
+      Navigator.of(context).pop();
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            'Invitation sent to '
+                '${user['displayName'] ?? 'user'}!',
+          ),
+        ),
+      );
+    } catch (error) {
+      _show('Unable to send invitation: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _sendingInvite = false);
+      }
+    }
+  }
+
+
+// OPEN REGISTERED USER SEARCH
+  void _openUserSearch() {
+    if (!_isDriver || _data?['active'] != true) return;
+
+    _userSearchController.clear();
+    _searchResults = [];
+    _searchError = null;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, dialogSetState) {
+            return AlertDialog(
+              title: const Text('Invite registered users'),
+              content: SizedBox(
+                width: 400,
+                height: 380,
+                child: Column(
+                  children: [
+                    TextField(
+                      controller: _userSearchController,
+                      autofocus: true,
+                      onChanged: (value) async {
+                        dialogSetState(() {});
+                        await _searchRegisteredUsers(value);
+                        if (mounted) dialogSetState(() {});
+                      },
+                      decoration: InputDecoration(
+                        hintText: 'Search name or username',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: IconButton(
+                          onPressed: () {
+                            _userSearchController.clear();
+                            setState(() {
+                              _searchResults = [];
+                              _searchError = null;
+                            });
+                            dialogSetState(() {});
+                          },
+                          icon: const Icon(Icons.close),
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Expanded(
+                      child: _searchingUsers
+                          ? const Center(
+                        child: CircularProgressIndicator(),
+                      )
+                          : _searchError != null
+                          ? Center(
+                        child: Text(_searchError!),
+                      )
+                          : _userSearchController.text
+                          .trim()
+                          .isEmpty
+                          ? const Center(
+                        child: Text(
+                          'Search by name or username.',
+                        ),
+                      )
+                          : _searchResults.isEmpty
+                          ? const Center(
+                        child: Text(
+                          'No registered users found.',
+                        ),
+                      )
+                          : ListView.builder(
+                        itemCount: _searchResults.length,
+                        itemBuilder: (context, index) {
+                          final user =
+                          _searchResults[index];
+
+                          final name =
+                              user['displayName']
+                                  ?.toString() ??
+                                  'User';
+
+                          final username =
+                              user['username']
+                                  ?.toString() ??
+                                  '';
+
+                          final photoURL =
+                          user['photoURL']
+                              ?.toString();
+
+                          final alreadyMember =
+                          _memberIds.contains(
+                            user['uid'],
+                          );
+
+                          return ListTile(
+                            contentPadding:
+                            EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              backgroundImage:
+                              photoURL != null &&
+                                  photoURL.isNotEmpty
+                                  ? NetworkImage(
+                                photoURL,
+                              )
+                                  : null,
+                              child: photoURL == null ||
+                                  photoURL.isEmpty
+                                  ? const Icon(
+                                Icons.person,
+                              )
+                                  : null,
+                            ),
+                            title: Text(
+                              name,
+                              maxLines: 1,
+                              overflow:
+                              TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              '@$username',
+                            ),
+                            trailing: alreadyMember
+                                ? const Text('Member')
+                                : FilledButton(
+                              onPressed:
+                              _sendingInvite
+                                  ? null
+                                  : () =>
+                                  _sendUserInvitation(
+                                    user,
+                                  ),
+                              child: const Text(
+                                'Invite',
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () =>
+                      Navigator.pop(dialogContext),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
   bool _startingLocation = false;
   bool _sending = false;
   bool _endingRide = false;
@@ -144,12 +523,18 @@ class _RideScreenState extends State<RideScreen> {
 
         if (newData['active'] != true) {
           _stopLocationSharing();
+          _stopWatchingPickupPoints();
           return;
         }
 
         if (!wasActive) {
           _watchOtherLocations();
           _shareLocation();
+        }
+
+        // ALL RIDE MEMBERS WATCH SHARED PICKUP POINTS
+        if (_pickupsSub == null) {
+          _watchPickupPoints();
         }
       },
       onError: (error) {
@@ -235,15 +620,22 @@ class _RideScreenState extends State<RideScreen> {
 
           setState(() => _myLocation = point);
 
+          if (_isDriver) {
+            _checkPickupProximity(point);
+          }
+
           try {
+            // Existing Firestore live-location update
             await _ride.collection('locations').doc(_user.uid).set({
               'point': toGeo(point),
               'name': _user.displayName,
               'updatedAt': FieldValue.serverTimestamp(),
             });
+
           } catch (error) {
             _show('Unable to update location: $error');
           }
+
         },
         onError: (error) {
           _show('GPS error: $error');
@@ -256,12 +648,301 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
+  // DRIVER: WATCH PASSENGERS' SAVED PICKUP POINTS.
+// ALL RIDE MEMBERS: WATCH EVERYONE'S PICKUP POINTS.
+  void _watchPickupPoints() {
+    if (_pickupsSub != null) return;
+
+    debugPrint('PICKUP LISTENER STARTED');
+    debugPrint('Current user: ${_user.uid}');
+    debugPrint('Ride ID: ${widget.rideId}');
+    debugPrint('Is driver: $_isDriver');
+    debugPrint('Ride members: $_memberIds');
+
+    _pickupsSub = _ride.collection('pickups').snapshots().listen(
+          (snapshot) {
+        if (!mounted) return;
+
+        debugPrint('========== PICKUP SNAPSHOT ==========');
+        debugPrint('Pickup documents: ${snapshot.docs.length}');
+
+        for (final doc in snapshot.docs) {
+          debugPrint('Pickup ID: ${doc.id}');
+          debugPrint('Pickup data: ${doc.data()}');
+          debugPrint('Point type: ${doc.data()['point'].runtimeType}');
+        }
+
+        debugPrint('=====================================');
+
+        setState(() {
+          _pickupPoints
+            ..clear()
+            ..addEntries(
+              snapshot.docs.map(
+                    (doc) => MapEntry(doc.id, doc.data()),
+              ),
+            );
+        });
+
+        if (_isDriver && _myLocation != null) {
+          _checkPickupProximity(_myLocation!);
+        }
+      },
+      onError: (error) {
+        debugPrint('PICKUP LISTENER ERROR: $error');
+        _show('Pickup listener error: $error');
+      },
+    );
+  }
+
+  void _stopWatchingPickupPoints() {
+    _pickupsSub?.cancel();
+    _pickupsSub = null;
+    _pickupPoints.clear();
+    _proximityChecksInProgress.clear();
+  }
+
+  // DRIVER: CREATE ONE ALERT WHEN WITHIN 100 METRES OF A PICKUP.
+  Future<void> _checkPickupProximity(LatLng driverLocation) async {
+    if (!_isDriver || _data?['active'] != true) return;
+
+    for (final entry in _pickupPoints.entries) {
+      final passengerId = entry.key;
+      final pickup = entry.value;
+      final geo = pickup['point'];
+      final updatedAt = pickup['updatedAt'];
+
+      if (passengerId == _user.uid ||
+          geo is! GeoPoint ||
+          updatedAt is! Timestamp ||
+          _proximityChecksInProgress.contains(passengerId)) {
+        continue;
+      }
+
+      final pickupPoint = toLatLng(geo);
+      final distanceMeters = Geolocator.distanceBetween(
+        driverLocation.latitude,
+        driverLocation.longitude,
+        pickupPoint.latitude,
+        pickupPoint.longitude,
+      );
+
+      if (distanceMeters > 100) continue;
+
+      _proximityChecksInProgress.add(passengerId);
+      try {
+        await RideService().createPickupNotification(
+          rideId: widget.rideId,
+          type: 'pickup_nearby',
+          recipientId: passengerId,
+          senderId: _user.uid,
+          passengerId: passengerId,
+          message: 'Your driver is within 100 metres of your pickup point.',
+          distanceMeters: distanceMeters,
+          pickupVersion: updatedAt.millisecondsSinceEpoch,
+        );
+      } catch (error) {
+        debugPrint('Pickup proximity notification failed: $error');
+      } finally {
+        _proximityChecksInProgress.remove(passengerId);
+      }
+    }
+  }
+
+// TEMPORARY FIRESTORE CONNECTION TEST
+  Future<void> _testNotificationConnection() async {
+    try {
+      debugPrint('Testing notifications...');
+      debugPrint('Current user: ${_user.uid}');
+      debugPrint('Ride ID: ${widget.rideId}');
+
+      final result = await _ride
+          .collection('notifications')
+          .where('recipientId', isEqualTo: _user.uid)
+          .get()
+          .timeout(const Duration(seconds: 15));
+
+      debugPrint('SUCCESS: Notifications connected');
+      debugPrint('Documents found: ${result.docs.length}');
+
+      for (final doc in result.docs) {
+        debugPrint('Notification: ${doc.data()}');
+      }
+    } catch (e, stackTrace) {
+      debugPrint('NOTIFICATION ERROR: $e');
+      debugPrint('$stackTrace');
+    }
+  }
+
+
+  Future<void> _openNotifications() async {
+    if (!mounted) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(sheetContext).size.height * 0.65,
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: _notificationsStream,
+              builder: (context, snapshot) {
+                // TEMPORARY NOTIFICATION STREAM DIAGNOSTICS
+                debugPrint('========== NOTIFICATION STREAM ==========');
+                debugPrint('Connection: ${snapshot.connectionState}');
+                debugPrint('Has data: ${snapshot.hasData}');
+                debugPrint('Has error: ${snapshot.hasError}');
+                debugPrint('Error: ${snapshot.error}');
+                debugPrint('Documents: ${snapshot.data?.docs.length}');
+                debugPrint('=========================================');
+
+                if (snapshot.hasError) {
+                  debugPrint(
+                    'NOTIFICATION STREAM ERROR: ${snapshot.error}',
+                  );
+
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.cloud_off,
+                            size: 42,
+                          ),
+                          const SizedBox(height: 12),
+                          const Text(
+                            'Unable to load notifications',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            snapshot.error.toString(),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+
+                if (snapshot.connectionState ==
+                    ConnectionState.waiting &&
+                    !snapshot.hasData) {
+                  return const Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(),
+                        SizedBox(height: 12),
+                        Text('Connecting to notifications...'),
+                      ],
+                    ),
+                  );
+                }
+
+                if (!snapshot.hasData) {
+                  return const Center(
+                    child: Text('Waiting for notification data...'),
+                  );
+                }
+
+                final docs = [...snapshot.data!.docs];
+
+                docs.sort((a, b) {
+                  final aTime = a.data()['createdAt'];
+                  final bTime = b.data()['createdAt'];
+
+                  final aDate =
+                  aTime is Timestamp ? aTime : Timestamp(0, 0);
+                  final bDate =
+                  bTime is Timestamp ? bTime : Timestamp(0, 0);
+
+                  return bDate.compareTo(aDate);
+                });
+
+                if (docs.isEmpty) {
+                  return const Center(
+                    child: Text('No notifications yet.'),
+                  );
+                }
+
+                return ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  itemCount: docs.length,
+                  separatorBuilder: (_, __) =>
+                  const Divider(height: 1),
+                  itemBuilder: (context, index) {
+                    final doc = docs[index];
+                    final data = doc.data();
+
+                    final isRead = data['read'] == true;
+                    final type = data['type']?.toString();
+
+                    final title = type == 'pickup_nearby'
+                        ? 'Driver nearby'
+                        : type == 'pickup_off_route'
+                        ? 'Pickup is off route'
+                        : 'Ride notification';
+
+                    return ListTile(
+                      leading: CircleAvatar(
+                        child: Icon(
+                          type == 'pickup_nearby'
+                              ? Icons.near_me
+                              : Icons.route,
+                        ),
+                      ),
+                      title: Text(title),
+                      subtitle: Text(
+                        data['message']?.toString() ?? '',
+                      ),
+                      trailing: isRead
+                          ? const Icon(Icons.done, size: 18)
+                          : const Icon(Icons.circle, size: 10),
+                      onTap: isRead
+                          ? null
+                          : () async {
+                        try {
+                          await doc.reference.update({
+                            'read': true,
+                          });
+                        } catch (error) {
+                          debugPrint(
+                            'MARK READ ERROR: $error',
+                          );
+
+                          if (mounted) {
+                            _show(
+                              'Unable to mark notification read: $error',
+                            );
+                          }
+                        }
+                      },
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+
   void _stopLocationSharing() {
     _gpsSub?.cancel();
     _gpsSub = null;
 
     _locationSub?.cancel();
     _locationSub = null;
+    _stopWatchingPickupPoints();
 
     if (mounted) {
       setState(() {
@@ -990,7 +1671,9 @@ class _RideScreenState extends State<RideScreen> {
     _rideSub?.cancel();
     _gpsSub?.cancel();
     _locationSub?.cancel();
+    _pickupsSub?.cancel();
     _messageController.dispose();
+    _userSearchController.dispose();
 
     super.dispose();
   }
@@ -1057,7 +1740,17 @@ class _RideScreenState extends State<RideScreen> {
 
     final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
 
-    final markers = <Marker>[
+    final markers = <Marker>[// SHARED PICKUP POINTS
+      for (final entry in _pickupPoints.entries)
+        if (entry.value['point'] is GeoPoint)
+          _marker(
+            toLatLng(entry.value['point'] as GeoPoint),
+            Icons.location_on,
+            Colors.teal,
+            entry.key == _user.uid
+                ? 'Your Pickup'
+                : 'Pickup ${entry.key.length > 5 ? entry.key.substring(0, 5) : entry.key}',
+          ),
       if (endPoint != null)
         _marker(
           endPoint,
@@ -1116,10 +1809,28 @@ class _RideScreenState extends State<RideScreen> {
           ],
         ),
         actions: [
+          StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: _notificationsStream,
+            builder: (context, snapshot) {
+              final unread = snapshot.data?.docs
+                  .where((doc) => doc.data()['read'] != true)
+                  .length ??
+                  0;
+              return IconButton(
+                tooltip: 'Notifications',
+                onPressed: _openNotifications,
+                icon: Badge(
+                  isLabelVisible: unread > 0,
+                  label: Text(unread > 99 ? '99+' : '$unread'),
+                  child: const Icon(Icons.notifications_outlined),
+                ),
+              );
+            },
+          ),
           if (active && _isDriver)
             IconButton(
               tooltip: 'Invite passengers',
-              onPressed: _invite,
+              onPressed: _openUserSearch,
               icon: const Icon(Icons.share),
             ),
 
@@ -1357,7 +2068,7 @@ class _RideScreenState extends State<RideScreen> {
                       const Spacer(),
                       if (active && _isDriver)
                         TextButton.icon(
-                          onPressed: _invite,
+                          onPressed: _openUserSearch,
                           icon: const Icon(
                             Icons.person_add_alt_1,
                             size: 18,
@@ -1383,6 +2094,18 @@ class _RideScreenState extends State<RideScreen> {
                       },
                     ),
                   ),
+                  if (active && !_isDriver) ...[
+                    const SizedBox(height: 10),
+
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _choosePickupPoint,
+                        icon: const Icon(Icons.location_on_outlined),
+                        label: const Text('Set Pickup Point'),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

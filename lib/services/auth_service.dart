@@ -17,11 +17,16 @@ class AuthService {
 
   Stream<User?> get authStateChanges => _auth.authStateChanges();
 
-  // Sync safe profile information to publicProfiles.
+  // ------------------------------------------------------------
+  // PUBLIC PROFILE SYNC
+  // Called only when creating or updating a profile.
+  // ------------------------------------------------------------
+
   Future<void> _syncPublicProfile(UserModel profile) async {
     final data = <String, dynamic>{
       'displayName': profile.displayName,
-      'username': profile.username,
+      'displayNameLower': profile.displayName.toLowerCase().trim(),
+      'username': profile.username.toLowerCase().trim(),
     };
 
     if (profile.photoURL != null && profile.photoURL!.isNotEmpty) {
@@ -34,28 +39,40 @@ class AuthService {
         .set(data);
   }
 
+  // ------------------------------------------------------------
+  // GET CURRENT USER PROFILE
+  // Read-only.
+  // ------------------------------------------------------------
+
   Future<UserModel?> getCurrentUserProfile() async {
     final user = _auth.currentUser;
+
     if (user == null) return null;
 
     return getUserProfile(user.uid);
   }
+
+  // ------------------------------------------------------------
+  // STREAM USER PROFILE
+  // Read-only. Does not write to publicProfiles.
+  // ------------------------------------------------------------
 
   Stream<UserModel?> streamUserProfile(String uid) {
     return _firestore
         .collection(AppConstants.usersCollection)
         .doc(uid)
         .snapshots()
-        .asyncMap((doc) async {
+        .map((doc) {
       if (!doc.exists) return null;
 
-      final profile = UserModel.fromFirestore(doc);
-
-      await _syncPublicProfile(profile);
-
-      return profile;
+      return UserModel.fromFirestore(doc);
     });
   }
+
+  // ------------------------------------------------------------
+  // GET USER PROFILE
+  // Read-only. Does not write to publicProfiles.
+  // ------------------------------------------------------------
 
   Future<UserModel?> getUserProfile(String uid) async {
     final doc = await _firestore
@@ -65,14 +82,13 @@ class AuthService {
 
     if (!doc.exists) return null;
 
-    final profile = UserModel.fromFirestore(doc);
-
-    await _syncPublicProfile(profile);
-
-    return profile;
+    return UserModel.fromFirestore(doc);
   }
 
+  // ------------------------------------------------------------
   // REGISTER
+  // ------------------------------------------------------------
+
   Future<UserModel> registerWithEmailAndPassword({
     required String email,
     required String password,
@@ -81,9 +97,14 @@ class AuthService {
     required String requestedRole,
   }) async {
     final normalizedUsername = username.toLowerCase().trim();
+    final normalizedDisplayName = displayName.trim();
 
     if (normalizedUsername.isEmpty) {
       throw Exception('Username cannot be empty.');
+    }
+
+    if (normalizedDisplayName.isEmpty) {
+      throw Exception('Display name cannot be empty.');
     }
 
     UserCredential? credential;
@@ -116,15 +137,14 @@ class AuthService {
           .collection('publicProfiles')
           .doc(uid);
 
-      // 3. Assign a safe default role.
-      // Publisher privileges should be granted through trusted authorization.
+      // 3. Assign safe default role.
+      // Never trust requestedRole for privileged role assignment.
       final assignedRole = AppConstants.roleSubscriber;
-
       final initialStatus = AppConstants.statusActive;
 
       final userModel = UserModel(
         uid: uid,
-        displayName: displayName.trim(),
+        displayName: normalizedDisplayName,
         username: normalizedUsername,
         email: email.trim(),
         role: assignedRole,
@@ -152,24 +172,25 @@ class AuthService {
           userModel.toCreateMap(),
         );
 
-        final publicData = <String, dynamic>{
+        transaction.set(publicProfileRef, {
           'displayName': userModel.displayName,
+          'displayNameLower':
+          userModel.displayName.toLowerCase().trim(),
           'username': userModel.username,
-        };
-
-        transaction.set(publicProfileRef, publicData);
+        });
       });
 
       // 5. Update Firebase Auth display name.
-      await user.updateDisplayName(displayName.trim());
+      await user.updateDisplayName(normalizedDisplayName);
 
       return userModel;
     } catch (e) {
-      // Roll back the newly created Auth account if registration fails.
+      // Roll back newly created Auth account if registration fails.
       if (credential?.user != null) {
         try {
           await credential!.user!.delete();
         } catch (deleteError) {
+          // Keep this error in logs for recovery.
           print('Auth rollback failed: $deleteError');
         }
       }
@@ -178,21 +199,39 @@ class AuthService {
     }
   }
 
+  // ------------------------------------------------------------
   // LOGIN
+  // Authenticate first, then fetch profile.
+  // ------------------------------------------------------------
+
   Future<UserModel?> signInWithEmailAndPassword({
     required String email,
     required String password,
   }) async {
-    final cred = await _auth.signInWithEmailAndPassword(
+    final credential = await _auth.signInWithEmailAndPassword(
       email: email.trim(),
       password: password,
     );
 
-    final profile = await getUserProfile(cred.user!.uid);
+    final user = credential.user;
 
-    if (profile != null &&
-        profile.accountStatus == AppConstants.statusSuspended) {
+    if (user == null) {
+      throw Exception('Firebase did not return a user account.');
+    }
+
+    // Fetch profile without writing to publicProfiles.
+    final profile = await getUserProfile(user.uid);
+
+    if (profile == null) {
+      throw Exception(
+        'Your account exists, but your user profile could not be found. '
+            'Please contact support.',
+      );
+    }
+
+    if (profile.accountStatus == AppConstants.statusSuspended) {
       await _auth.signOut();
+
       throw Exception(
         'Your account has been suspended. Please contact support.',
       );
@@ -201,20 +240,35 @@ class AuthService {
     return profile;
   }
 
+  // ------------------------------------------------------------
   // RESET PASSWORD
+  // ------------------------------------------------------------
+
   Future<void> sendPasswordResetEmail(String email) async {
     await _auth.sendPasswordResetEmail(
       email: email.trim(),
     );
   }
 
+  // ------------------------------------------------------------
   // UPDATE PROFILE
+  // ------------------------------------------------------------
+
   Future<void> updateProfile({
     required String displayName,
     File? newProfileImage,
   }) async {
     final user = _auth.currentUser;
-    if (user == null) throw Exception('Not authenticated');
+
+    if (user == null) {
+      throw Exception('Not authenticated.');
+    }
+
+    final normalizedDisplayName = displayName.trim();
+
+    if (normalizedDisplayName.isEmpty) {
+      throw Exception('Display name cannot be empty.');
+    }
 
     String? photoUrl;
 
@@ -230,10 +284,10 @@ class AuthService {
       await user.updatePhotoURL(photoUrl);
     }
 
-    await user.updateDisplayName(displayName.trim());
+    await user.updateDisplayName(normalizedDisplayName);
 
     final updateData = <String, dynamic>{
-      'displayName': displayName.trim(),
+      'displayName': normalizedDisplayName,
       'updatedAt': FieldValue.serverTimestamp(),
     };
 
@@ -246,14 +300,19 @@ class AuthService {
         .doc(user.uid)
         .update(updateData);
 
+    // Fetch updated profile (read-only).
     final updatedProfile = await getUserProfile(user.uid);
 
+    // Sync public profile only after an actual profile update.
     if (updatedProfile != null) {
       await _syncPublicProfile(updatedProfile);
     }
   }
 
+  // ------------------------------------------------------------
   // LOGOUT
+  // ------------------------------------------------------------
+
   Future<void> signOut() async {
     await _auth.signOut();
   }
