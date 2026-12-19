@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
@@ -23,13 +22,11 @@ import '../screens/chat/private_chat_screen.dart';
 
 // Ride screens
 import '../screens/rides/rides_screen.dart';
+import '../screens/rides/find_rides_screen.dart';
 import '../screens/rides/create_ride_screen.dart';
 import '../screens/rides/ride_screen.dart';
 
 class AppRouter {
-  // Stores ride invitation when user needs to log in first.
-  static String? _pendingInvite;
-
   static GoRouter createRouter(AuthProvider authProvider) {
     return GoRouter(
       initialLocation: '/',
@@ -46,19 +43,7 @@ class AppRouter {
 
         // User is not authenticated.
         if (!authProvider.isAuthenticated) {
-          // Preserve ride invitation before redirecting to login.
-          if (path.startsWith('/join/')) {
-            _pendingInvite = path;
-          }
-
           return loggingIn ? null : '/login';
-        }
-
-        // User has logged in. Restore pending ride invitation.
-        if (_pendingInvite != null) {
-          final target = _pendingInvite;
-          _pendingInvite = null;
-          return target;
         }
 
         // Authenticated user should not remain on auth screens.
@@ -143,12 +128,8 @@ class AppRouter {
           builder: (context, state) => const RidesScreen(),
         ),
         GoRoute(
-          path: '/join/:id',
-          builder: (context, state) {
-            return RidesScreen(
-              inviteId: state.pathParameters['id'],
-            );
-          },
+          path: '/find-rides',
+          builder: (context, state) => const FindRidesScreen(),
         ),
         GoRoute(
           path: '/create-ride',

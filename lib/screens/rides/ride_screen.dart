@@ -1,7 +1,5 @@
 import 'dart:async';
 
-
-import '../../services/user_search_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,9 +7,8 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
-import 'package:share_plus/share_plus.dart';
-import 'pickup_point_picker_screen.dart';
 
+import '../../models/join_request_model.dart'; // adjust path if needed
 import '../../providers/auth_provider.dart';
 import '../../services/ride_service.dart';
 
@@ -33,398 +30,24 @@ class _RideScreenState extends State<RideScreen> {
   late final DocumentReference<Map<String, dynamic>> _ride =
   RideService().rides.doc(widget.rideId);
 
-  final TextEditingController _messageController =
-  TextEditingController();
+  final TextEditingController _messageController = TextEditingController();
 
   final MapController _mapController = MapController();
 
   StreamSubscription? _rideSub;
   StreamSubscription? _gpsSub;
   StreamSubscription? _locationSub;
-  StreamSubscription? _pickupsSub;
 
-  final Map<String, Map<String, dynamic>> _pickupPoints = {};
-  final Set<String> _proximityChecksInProgress = {};
-
-  late final Stream<QuerySnapshot<Map<String, dynamic>>> _notificationsStream =
-  _ride.collection('notifications')
-      .where('recipientId', isEqualTo: _user.uid)
-      .snapshots();
+  // Passengers already told that the driver is near the pickup point.
+  final Set<String> _notifiedNearby = {};
 
   Map<String, dynamic>? _data;
   Map<String, Map<String, dynamic>> _others = {};
 
   LatLng? _myLocation;
-  final UserSearchService _userSearchService = UserSearchService();
 
-  final TextEditingController _userSearchController =
-  TextEditingController();
-
-  bool _searchingUsers = false;
-  bool _sendingInvite = false;
-
-  List<Map<String, dynamic>> _searchResults = [];
-  String? _searchError;
   String? _notice;
-  Future<void> _choosePickupPoint() async {
-    if (_isDriver || _data?['active'] != true) return;
 
-    final pickupRef = _ride.collection('pickups').doc(_user.uid);
-
-    try {
-      final existing = await pickupRef.get();
-      LatLng? initialPoint;
-      final savedPoint = existing.data()?['point'];
-
-      if (savedPoint is GeoPoint) {
-        initialPoint = toLatLng(savedPoint);
-      }
-
-      if (!mounted) return;
-
-      final selectedPoint = await Navigator.push<LatLng>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PickupPointPickerScreen(
-            initialPoint: initialPoint,
-          ),
-        ),
-      );
-
-      if (selectedPoint == null || !mounted) return;
-
-      final rideSnapshot = await _ride.get();
-      final rideData = rideSnapshot.data();
-      final members = (rideData?['memberIds'] as List? ?? [])
-          .map((id) => id.toString())
-          .toList();
-
-      if (rideData?['active'] != true ||
-          !members.contains(_user.uid)) {
-        throw Exception('You are no longer a member of this ride.');
-      }
-
-      final driverId = rideData?['driverId']?.toString();
-      if (driverId == null || driverId.isEmpty) {
-        throw Exception('Ride driver information is missing.');
-      }
-
-      await pickupRef.set({
-        'point': toGeo(selectedPoint),
-        'updatedAt': FieldValue.serverTimestamp(),
-      });
-
-      final savedPickup = await pickupRef.get();
-      final updatedAt = savedPickup.data()?['updatedAt'];
-      if (updatedAt is! Timestamp) {
-        _show('Pickup saved, but its version could not be verified.');
-        return;
-      }
-
-      final start = rideData?['start'];
-      final end = rideData?['end'];
-      if (start is! GeoPoint || end is! GeoPoint) {
-        _show('Pickup saved. Route information is unavailable.');
-        return;
-      }
-
-      final rideService = RideService();
-      final route = await rideService.fetchRoute(
-        toLatLng(start),
-        toLatLng(end),
-      );
-
-      if (route == null || route.length < 2) {
-        _show('Pickup saved. Unable to calculate the road route.');
-        return;
-      }
-
-      final distanceMeters = distanceToRouteMeters(selectedPoint, route);
-      if (!distanceMeters.isFinite) {
-        _show('Pickup saved. Unable to check route distance.');
-        return;
-      }
-
-      if (distanceMeters > 500) {
-        await rideService.createPickupNotification(
-          rideId: widget.rideId,
-          type: 'pickup_off_route',
-          recipientId: driverId,
-          senderId: _user.uid,
-          passengerId: _user.uid,
-          message: 'Passenger pickup point is '
-              '${distanceMeters.round()} metres away from the planned route.',
-          distanceMeters: distanceMeters,
-          pickupVersion: updatedAt.millisecondsSinceEpoch,
-        );
-
-        _show('Pickup saved. Driver notified: '
-            '${distanceMeters.round()}m from the route.');
-      } else {
-        _show('Pickup saved! Your point is within 500m of the route.');
-      }
-    } catch (e) {
-      _show('Unable to save or check pickup point: $e');
-    }
-  }
-// SEARCH REGISTERED USERS
-  Future<void> _searchRegisteredUsers(String query) async {
-    if (query.trim().isEmpty) {
-      if (!mounted) return;
-
-      setState(() {
-        _searchResults = [];
-        _searchError = null;
-      });
-      return;
-    }
-
-    setState(() {
-      _searchingUsers = true;
-      _searchError = null;
-    });
-
-    try {
-      final users = await _userSearchService.searchUsers(
-        query: query,
-        currentUserId: _user.uid,
-      );
-
-      if (!mounted) return;
-
-      setState(() {
-        _searchResults = users;
-        _searchingUsers = false;
-      });
-    } catch (error) {
-      if (!mounted) return;
-
-      setState(() {
-        _searchError = error.toString();
-        _searchingUsers = false;
-      });
-    }
-  }
-
-// SEND INVITATION TO A REGISTERED USER
-
-  Future<void> _sendUserInvitation(
-      Map<String, dynamic> user,
-      ) async {
-    if (!_isDriver || _data?['active'] != true) return;
-
-    final recipientId = user['uid']?.toString();
-
-    if (recipientId == null || recipientId.isEmpty) {
-      _show('Invalid user.');
-      return;
-    }
-
-    if (_memberIds.contains(recipientId)) {
-      _show('This user is already a ride member.');
-      return;
-    }
-
-    final maxMembers =
-        (_data?['maxMembers'] as num?)?.toInt() ?? 4;
-
-    if (_memberIds.length >= maxMembers) {
-      _show('This ride is already full.');
-      return;
-    }
-
-    setState(() => _sendingInvite = true);
-
-    try {
-      await RideService().sendInvitation(
-        rideId: widget.rideId,
-        driverId: _user.uid,
-        driverName: _user.displayName ?? 'Driver',
-        recipientId: recipientId,
-        recipientName:
-        user['displayName']?.toString() ?? 'Passenger',
-      );
-
-      if (!mounted) return;
-
-      Navigator.of(context).pop();
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text(
-            'Invitation sent to '
-                '${user['displayName'] ?? 'user'}!',
-          ),
-        ),
-      );
-    } catch (error) {
-      _show('Unable to send invitation: $error');
-    } finally {
-      if (mounted) {
-        setState(() => _sendingInvite = false);
-      }
-    }
-  }
-
-
-// OPEN REGISTERED USER SEARCH
-  void _openUserSearch() {
-    if (!_isDriver || _data?['active'] != true) return;
-
-    _userSearchController.clear();
-    _searchResults = [];
-    _searchError = null;
-
-    showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (context, dialogSetState) {
-            return AlertDialog(
-              title: const Text('Invite registered users'),
-              content: SizedBox(
-                width: 400,
-                height: 380,
-                child: Column(
-                  children: [
-                    TextField(
-                      controller: _userSearchController,
-                      autofocus: true,
-                      onChanged: (value) async {
-                        dialogSetState(() {});
-                        await _searchRegisteredUsers(value);
-                        if (mounted) dialogSetState(() {});
-                      },
-                      decoration: InputDecoration(
-                        hintText: 'Search name or username',
-                        prefixIcon: const Icon(Icons.search),
-                        suffixIcon: IconButton(
-                          onPressed: () {
-                            _userSearchController.clear();
-                            setState(() {
-                              _searchResults = [];
-                              _searchError = null;
-                            });
-                            dialogSetState(() {});
-                          },
-                          icon: const Icon(Icons.close),
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Expanded(
-                      child: _searchingUsers
-                          ? const Center(
-                        child: CircularProgressIndicator(),
-                      )
-                          : _searchError != null
-                          ? Center(
-                        child: Text(_searchError!),
-                      )
-                          : _userSearchController.text
-                          .trim()
-                          .isEmpty
-                          ? const Center(
-                        child: Text(
-                          'Search by name or username.',
-                        ),
-                      )
-                          : _searchResults.isEmpty
-                          ? const Center(
-                        child: Text(
-                          'No registered users found.',
-                        ),
-                      )
-                          : ListView.builder(
-                        itemCount: _searchResults.length,
-                        itemBuilder: (context, index) {
-                          final user =
-                          _searchResults[index];
-
-                          final name =
-                              user['displayName']
-                                  ?.toString() ??
-                                  'User';
-
-                          final username =
-                              user['username']
-                                  ?.toString() ??
-                                  '';
-
-                          final photoURL =
-                          user['photoURL']
-                              ?.toString();
-
-                          final alreadyMember =
-                          _memberIds.contains(
-                            user['uid'],
-                          );
-
-                          return ListTile(
-                            contentPadding:
-                            EdgeInsets.zero,
-                            leading: CircleAvatar(
-                              backgroundImage:
-                              photoURL != null &&
-                                  photoURL.isNotEmpty
-                                  ? NetworkImage(
-                                photoURL,
-                              )
-                                  : null,
-                              child: photoURL == null ||
-                                  photoURL.isEmpty
-                                  ? const Icon(
-                                Icons.person,
-                              )
-                                  : null,
-                            ),
-                            title: Text(
-                              name,
-                              maxLines: 1,
-                              overflow:
-                              TextOverflow.ellipsis,
-                            ),
-                            subtitle: Text(
-                              '@$username',
-                            ),
-                            trailing: alreadyMember
-                                ? const Text('Member')
-                                : FilledButton(
-                              onPressed:
-                              _sendingInvite
-                                  ? null
-                                  : () =>
-                                  _sendUserInvitation(
-                                    user,
-                                  ),
-                              child: const Text(
-                                'Invite',
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () =>
-                      Navigator.pop(dialogContext),
-                  child: const Text('Close'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
   bool _startingLocation = false;
   bool _sending = false;
   bool _endingRide = false;
@@ -438,6 +61,17 @@ class _RideScreenState extends State<RideScreen> {
       .collection('messages')
       .orderBy('sentAt', descending: true)
       .limit(100)
+      .snapshots();
+
+  // Pending passenger requests (driver only sees the panel).
+  late final Stream<List<JoinRequestModel>> _requestsStream =
+  RideService().pendingRequests(widget.rideId, _user.uid);
+
+  // Notifications addressed to the current user.
+  late final Stream<QuerySnapshot<Map<String, dynamic>>>
+  _notificationsStream = _ride
+      .collection('notifications')
+      .where('recipientId', isEqualTo: _user.uid)
       .snapshots();
 
   final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
@@ -484,8 +118,7 @@ class _RideScreenState extends State<RideScreen> {
         final wasActive = _data?['active'] == true;
         final wasMember = _memberIds.contains(_user.uid);
 
-        final members =
-        (newData['memberIds'] as List? ?? [])
+        final members = (newData['memberIds'] as List? ?? [])
             .map((id) => id.toString())
             .toList();
 
@@ -523,18 +156,12 @@ class _RideScreenState extends State<RideScreen> {
 
         if (newData['active'] != true) {
           _stopLocationSharing();
-          _stopWatchingPickupPoints();
           return;
         }
 
         if (!wasActive) {
           _watchOtherLocations();
           _shareLocation();
-        }
-
-        // ALL RIDE MEMBERS WATCH SHARED PICKUP POINTS
-        if (_pickupsSub == null) {
-          _watchPickupPoints();
         }
       },
       onError: (error) {
@@ -556,8 +183,7 @@ class _RideScreenState extends State<RideScreen> {
         setState(() {
           _others = {
             for (final doc in snapshot.docs)
-              if (doc.id != _user.uid)
-                doc.id: doc.data(),
+              if (doc.id != _user.uid) doc.id: doc.data(),
           };
         });
       },
@@ -574,8 +200,7 @@ class _RideScreenState extends State<RideScreen> {
     _startingLocation = true;
 
     try {
-      final serviceEnabled =
-      await Geolocator.isLocationServiceEnabled();
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
 
       if (!serviceEnabled) {
         _show('Please turn on your device location.');
@@ -600,6 +225,8 @@ class _RideScreenState extends State<RideScreen> {
         return;
       }
 
+      _gpsSub?.cancel();
+
       _gpsSub = Geolocator.getPositionStream(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
@@ -619,23 +246,17 @@ class _RideScreenState extends State<RideScreen> {
           );
 
           setState(() => _myLocation = point);
-
-          if (_isDriver) {
-            _checkPickupProximity(point);
-          }
+          _checkNearbyPickup(point);
 
           try {
-            // Existing Firestore live-location update
             await _ride.collection('locations').doc(_user.uid).set({
               'point': toGeo(point),
               'name': _user.displayName,
               'updatedAt': FieldValue.serverTimestamp(),
             });
-
           } catch (error) {
             _show('Unable to update location: $error');
           }
-
         },
         onError: (error) {
           _show('GPS error: $error');
@@ -648,301 +269,12 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
-  // DRIVER: WATCH PASSENGERS' SAVED PICKUP POINTS.
-// ALL RIDE MEMBERS: WATCH EVERYONE'S PICKUP POINTS.
-  void _watchPickupPoints() {
-    if (_pickupsSub != null) return;
-
-    debugPrint('PICKUP LISTENER STARTED');
-    debugPrint('Current user: ${_user.uid}');
-    debugPrint('Ride ID: ${widget.rideId}');
-    debugPrint('Is driver: $_isDriver');
-    debugPrint('Ride members: $_memberIds');
-
-    _pickupsSub = _ride.collection('pickups').snapshots().listen(
-          (snapshot) {
-        if (!mounted) return;
-
-        debugPrint('========== PICKUP SNAPSHOT ==========');
-        debugPrint('Pickup documents: ${snapshot.docs.length}');
-
-        for (final doc in snapshot.docs) {
-          debugPrint('Pickup ID: ${doc.id}');
-          debugPrint('Pickup data: ${doc.data()}');
-          debugPrint('Point type: ${doc.data()['point'].runtimeType}');
-        }
-
-        debugPrint('=====================================');
-
-        setState(() {
-          _pickupPoints
-            ..clear()
-            ..addEntries(
-              snapshot.docs.map(
-                    (doc) => MapEntry(doc.id, doc.data()),
-              ),
-            );
-        });
-
-        if (_isDriver && _myLocation != null) {
-          _checkPickupProximity(_myLocation!);
-        }
-      },
-      onError: (error) {
-        debugPrint('PICKUP LISTENER ERROR: $error');
-        _show('Pickup listener error: $error');
-      },
-    );
-  }
-
-  void _stopWatchingPickupPoints() {
-    _pickupsSub?.cancel();
-    _pickupsSub = null;
-    _pickupPoints.clear();
-    _proximityChecksInProgress.clear();
-  }
-
-  // DRIVER: CREATE ONE ALERT WHEN WITHIN 100 METRES OF A PICKUP.
-  Future<void> _checkPickupProximity(LatLng driverLocation) async {
-    if (!_isDriver || _data?['active'] != true) return;
-
-    for (final entry in _pickupPoints.entries) {
-      final passengerId = entry.key;
-      final pickup = entry.value;
-      final geo = pickup['point'];
-      final updatedAt = pickup['updatedAt'];
-
-      if (passengerId == _user.uid ||
-          geo is! GeoPoint ||
-          updatedAt is! Timestamp ||
-          _proximityChecksInProgress.contains(passengerId)) {
-        continue;
-      }
-
-      final pickupPoint = toLatLng(geo);
-      final distanceMeters = Geolocator.distanceBetween(
-        driverLocation.latitude,
-        driverLocation.longitude,
-        pickupPoint.latitude,
-        pickupPoint.longitude,
-      );
-
-      if (distanceMeters > 100) continue;
-
-      _proximityChecksInProgress.add(passengerId);
-      try {
-        await RideService().createPickupNotification(
-          rideId: widget.rideId,
-          type: 'pickup_nearby',
-          recipientId: passengerId,
-          senderId: _user.uid,
-          passengerId: passengerId,
-          message: 'Your driver is within 100 metres of your pickup point.',
-          distanceMeters: distanceMeters,
-          pickupVersion: updatedAt.millisecondsSinceEpoch,
-        );
-      } catch (error) {
-        debugPrint('Pickup proximity notification failed: $error');
-      } finally {
-        _proximityChecksInProgress.remove(passengerId);
-      }
-    }
-  }
-
-// TEMPORARY FIRESTORE CONNECTION TEST
-  Future<void> _testNotificationConnection() async {
-    try {
-      debugPrint('Testing notifications...');
-      debugPrint('Current user: ${_user.uid}');
-      debugPrint('Ride ID: ${widget.rideId}');
-
-      final result = await _ride
-          .collection('notifications')
-          .where('recipientId', isEqualTo: _user.uid)
-          .get()
-          .timeout(const Duration(seconds: 15));
-
-      debugPrint('SUCCESS: Notifications connected');
-      debugPrint('Documents found: ${result.docs.length}');
-
-      for (final doc in result.docs) {
-        debugPrint('Notification: ${doc.data()}');
-      }
-    } catch (e, stackTrace) {
-      debugPrint('NOTIFICATION ERROR: $e');
-      debugPrint('$stackTrace');
-    }
-  }
-
-
-  Future<void> _openNotifications() async {
-    if (!mounted) return;
-
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (sheetContext) {
-        return SafeArea(
-          child: SizedBox(
-            height: MediaQuery.of(sheetContext).size.height * 0.65,
-            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: _notificationsStream,
-              builder: (context, snapshot) {
-                // TEMPORARY NOTIFICATION STREAM DIAGNOSTICS
-                debugPrint('========== NOTIFICATION STREAM ==========');
-                debugPrint('Connection: ${snapshot.connectionState}');
-                debugPrint('Has data: ${snapshot.hasData}');
-                debugPrint('Has error: ${snapshot.hasError}');
-                debugPrint('Error: ${snapshot.error}');
-                debugPrint('Documents: ${snapshot.data?.docs.length}');
-                debugPrint('=========================================');
-
-                if (snapshot.hasError) {
-                  debugPrint(
-                    'NOTIFICATION STREAM ERROR: ${snapshot.error}',
-                  );
-
-                  return Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.cloud_off,
-                            size: 42,
-                          ),
-                          const SizedBox(height: 12),
-                          const Text(
-                            'Unable to load notifications',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            snapshot.error.toString(),
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                }
-
-                if (snapshot.connectionState ==
-                    ConnectionState.waiting &&
-                    !snapshot.hasData) {
-                  return const Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        CircularProgressIndicator(),
-                        SizedBox(height: 12),
-                        Text('Connecting to notifications...'),
-                      ],
-                    ),
-                  );
-                }
-
-                if (!snapshot.hasData) {
-                  return const Center(
-                    child: Text('Waiting for notification data...'),
-                  );
-                }
-
-                final docs = [...snapshot.data!.docs];
-
-                docs.sort((a, b) {
-                  final aTime = a.data()['createdAt'];
-                  final bTime = b.data()['createdAt'];
-
-                  final aDate =
-                  aTime is Timestamp ? aTime : Timestamp(0, 0);
-                  final bDate =
-                  bTime is Timestamp ? bTime : Timestamp(0, 0);
-
-                  return bDate.compareTo(aDate);
-                });
-
-                if (docs.isEmpty) {
-                  return const Center(
-                    child: Text('No notifications yet.'),
-                  );
-                }
-
-                return ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                  itemCount: docs.length,
-                  separatorBuilder: (_, __) =>
-                  const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final doc = docs[index];
-                    final data = doc.data();
-
-                    final isRead = data['read'] == true;
-                    final type = data['type']?.toString();
-
-                    final title = type == 'pickup_nearby'
-                        ? 'Driver nearby'
-                        : type == 'pickup_off_route'
-                        ? 'Pickup is off route'
-                        : 'Ride notification';
-
-                    return ListTile(
-                      leading: CircleAvatar(
-                        child: Icon(
-                          type == 'pickup_nearby'
-                              ? Icons.near_me
-                              : Icons.route,
-                        ),
-                      ),
-                      title: Text(title),
-                      subtitle: Text(
-                        data['message']?.toString() ?? '',
-                      ),
-                      trailing: isRead
-                          ? const Icon(Icons.done, size: 18)
-                          : const Icon(Icons.circle, size: 10),
-                      onTap: isRead
-                          ? null
-                          : () async {
-                        try {
-                          await doc.reference.update({
-                            'read': true,
-                          });
-                        } catch (error) {
-                          debugPrint(
-                            'MARK READ ERROR: $error',
-                          );
-
-                          if (mounted) {
-                            _show(
-                              'Unable to mark notification read: $error',
-                            );
-                          }
-                        }
-                      },
-                    );
-                  },
-                );
-              },
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-
   void _stopLocationSharing() {
     _gpsSub?.cancel();
     _gpsSub = null;
 
     _locationSub?.cancel();
     _locationSub = null;
-    _stopWatchingPickupPoints();
 
     if (mounted) {
       setState(() {
@@ -1003,30 +335,30 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
-  // INVITE MEMBERS
-  Future<void> _invite() async {
-    final link = RideService().getInviteLink(widget.rideId);
-
+  // APPROVE PASSENGER REQUEST - DRIVER ONLY
+  Future<void> _approveRequest(JoinRequestModel request) async {
     try {
-      await Clipboard.setData(ClipboardData(text: link));
+      await RideService().approveRequest(request, widget.rideId, _user.uid);
 
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           behavior: SnackBarBehavior.floating,
-          content: Text('Invitation link copied!'),
-        ),
-      );
-
-      await SharePlus.instance.share(
-        ShareParams(
-          text: 'Join my ride!\n\n$link\n\n'
-              'Or enter this ride code: ${widget.rideId}',
+          content: Text('${request.userName} added to the ride.'),
         ),
       );
     } catch (error) {
-      _show('Unable to share invitation: $error');
+      _show(error.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  // DECLINE PASSENGER REQUEST - DRIVER ONLY
+  Future<void> _rejectRequest(JoinRequestModel request) async {
+    try {
+      await RideService().rejectRequest(request, _user.uid);
+    } catch (error) {
+      _show('Unable to decline request: $error');
     }
   }
 
@@ -1062,12 +394,15 @@ class _RideScreenState extends State<RideScreen> {
     if (confirmed != true || !mounted) return;
 
     try {
-      await _ride.update({
+      // One batch: remove the member and their last known location.
+      final batch = FirebaseFirestore.instance.batch();
+
+      batch.update(_ride, {
         'memberIds': FieldValue.arrayRemove([uid]),
       });
+      batch.delete(_ride.collection('locations').doc(uid));
 
-      // Remove the passenger's last known location.
-      await _ride.collection('locations').doc(uid).delete();
+      await batch.commit();
 
       if (!mounted) return;
 
@@ -1117,13 +452,20 @@ class _RideScreenState extends State<RideScreen> {
     setState(() => _leavingRide = true);
 
     try {
-      await _ride.update({
+      // Stop the GPS stream first so it cannot write a location
+      // after we are no longer a member.
+      _stopLocationSharing();
+
+      // One batch: the location delete is checked against the state
+      // before the batch, when we are still a member.
+      final batch = FirebaseFirestore.instance.batch();
+
+      batch.delete(_ride.collection('locations').doc(_user.uid));
+      batch.update(_ride, {
         'memberIds': FieldValue.arrayRemove([_user.uid]),
       });
 
-      await _ride.collection('locations').doc(_user.uid).delete();
-
-      _stopLocationSharing();
+      await batch.commit();
 
       if (!mounted) return;
 
@@ -1135,6 +477,130 @@ class _RideScreenState extends State<RideScreen> {
         setState(() => _leavingRide = false);
       }
     }
+  }
+
+  // DRIVER ONLY: tell each passenger once when the driver is near
+  // the common pickup point.
+  void _checkNearbyPickup(LatLng me) {
+    if (!_isDriver || _data?['active'] != true) return;
+
+    final geo = _data?['pickup'];
+    if (geo is! GeoPoint) return;
+
+    const distance = Distance();
+    final meters = distance.as(LengthUnit.Meter, me, toLatLng(geo));
+
+    if (meters > RideService.nearbyMeters) return;
+
+    for (final uid in _memberIds) {
+      if (uid == _user.uid || _notifiedNearby.contains(uid)) continue;
+
+      _notifiedNearby.add(uid);
+
+      RideService()
+          .sendPickupNearby(
+        rideId: widget.rideId,
+        driverId: _user.uid,
+        passengerId: uid,
+        meters: meters,
+      )
+          .catchError((_) {
+        _notifiedNearby.remove(uid);
+      });
+    }
+  }
+
+  // FOCUS MAP ON THE PICKUP POINT
+  void _focusPickup(LatLng point) {
+    HapticFeedback.selectionClick();
+    _mapController.move(point, 16);
+  }
+
+  // NOTIFICATION BELL
+  Widget _notificationBell() {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: _notificationsStream,
+      builder: (context, snapshot) {
+        final docs = snapshot.data?.docs ?? [];
+        final unread = docs.where((d) => d.data()['read'] != true).length;
+
+        return IconButton(
+          tooltip: 'Notifications',
+          onPressed: _showNotifications,
+          icon: Badge(
+            isLabelVisible: unread > 0,
+            label: Text('$unread'),
+            child: const Icon(Icons.notifications_rounded),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showNotifications() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (context) {
+        return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: _notificationsStream,
+          builder: (context, snapshot) {
+            final docs = (snapshot.data?.docs ?? []).toList()
+              ..sort((a, b) {
+                final at = (a.data()['createdAt'] as Timestamp?)
+                    ?.millisecondsSinceEpoch ??
+                    0;
+                final bt = (b.data()['createdAt'] as Timestamp?)
+                    ?.millisecondsSinceEpoch ??
+                    0;
+                return bt.compareTo(at);
+              });
+
+            if (docs.isEmpty) {
+              return const SizedBox(
+                height: 160,
+                child: Center(child: Text('No notifications yet.')),
+              );
+            }
+
+            return ListView.builder(
+              shrinkWrap: true,
+              itemCount: docs.length,
+              itemBuilder: (context, i) {
+                final n = docs[i].data();
+                final unread = n['read'] != true;
+
+                return ListTile(
+                  leading: Icon(
+                    n['type'] == 'pickup_nearby'
+                        ? Icons.directions_car_rounded
+                        : Icons.alt_route_rounded,
+                    color: unread ? Colors.teal : null,
+                  ),
+                  title: Text(
+                    n['message']?.toString() ?? 'Notification',
+                    style: TextStyle(
+                      fontWeight:
+                      unread ? FontWeight.bold : FontWeight.normal,
+                    ),
+                  ),
+                  trailing: Text(
+                    _timeLabel(n['createdAt']),
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    ).whenComplete(() {
+      // Mark as read after the sheet closes so unread items stay
+      // highlighted while it is open.
+      RideService()
+          .markNotificationsRead(widget.rideId, _user.uid)
+          .catchError((_) {});
+    });
   }
 
   // SEND CHAT MESSAGE
@@ -1338,6 +804,96 @@ class _RideScreenState extends State<RideScreen> {
     );
   }
 
+  // PENDING RIDE REQUESTS PANEL (driver only)
+  Widget _requestsPanel() {
+    final scheme = Theme.of(context).colorScheme;
+
+    return StreamBuilder<List<JoinRequestModel>>(
+      stream: _requestsStream,
+      builder: (context, snapshot) {
+        final requests = snapshot.data ?? [];
+        if (requests.isEmpty) return const SizedBox.shrink();
+
+        return Container(
+          width: double.infinity,
+          constraints: const BoxConstraints(maxHeight: 150),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          color: scheme.tertiaryContainer.withValues(alpha: 0.5),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.how_to_reg_rounded, size: 18),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Ride requests (${requests.length})',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: requests.length,
+                  itemBuilder: (context, i) {
+                    final r = requests[i];
+                    final hasPhoto = r.userPhotoUrl?.isNotEmpty ?? false;
+
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: CircleAvatar(
+                        radius: 16,
+                        backgroundImage:
+                        hasPhoto ? NetworkImage(r.userPhotoUrl!) : null,
+                        child: hasPhoto
+                            ? null
+                            : const Icon(Icons.person, size: 18),
+                      ),
+                      title: Text(
+                        r.userName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: r.message == null
+                          ? null
+                          : Text(
+                        r.message!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Decline',
+                            onPressed: () => _rejectRequest(r),
+                            icon: Icon(
+                              Icons.close_rounded,
+                              color: scheme.error,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Approve',
+                            onPressed: () => _approveRequest(r),
+                            icon: const Icon(
+                              Icons.check_circle_rounded,
+                              color: Colors.green,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   // MEMBER CARD
   Widget _memberCard(
       String uid,
@@ -1389,9 +945,7 @@ class _RideScreenState extends State<RideScreen> {
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(16),
               side: BorderSide(
-                color: isMe
-                    ? scheme.primary
-                    : scheme.outlineVariant,
+                color: isMe ? scheme.primary : scheme.outlineVariant,
               ),
             ),
             child: InkWell(
@@ -1409,9 +963,8 @@ class _RideScreenState extends State<RideScreen> {
                           children: [
                             CircleAvatar(
                               radius: 21,
-                              backgroundImage: hasPhoto
-                                  ? NetworkImage(photoURL)
-                                  : null,
+                              backgroundImage:
+                              hasPhoto ? NetworkImage(photoURL) : null,
                               child: hasPhoto
                                   ? null
                                   : const Icon(Icons.person),
@@ -1423,9 +976,7 @@ class _RideScreenState extends State<RideScreen> {
                                 width: 13,
                                 height: 13,
                                 decoration: BoxDecoration(
-                                  color: isLive
-                                      ? Colors.green
-                                      : Colors.grey,
+                                  color: isLive ? Colors.green : Colors.grey,
                                   shape: BoxShape.circle,
                                   border: Border.all(
                                     color: scheme.surface,
@@ -1439,8 +990,7 @@ class _RideScreenState extends State<RideScreen> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Column(
-                            crossAxisAlignment:
-                            CrossAxisAlignment.start,
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
                                 isMe ? '$name (You)' : name,
@@ -1501,9 +1051,7 @@ class _RideScreenState extends State<RideScreen> {
                           Icon(
                             Icons.my_location,
                             size: 14,
-                            color: isLive
-                                ? scheme.primary
-                                : scheme.outline,
+                            color: isLive ? scheme.primary : scheme.outline,
                           ),
                         ],
                       ],
@@ -1671,9 +1219,7 @@ class _RideScreenState extends State<RideScreen> {
     _rideSub?.cancel();
     _gpsSub?.cancel();
     _locationSub?.cancel();
-    _pickupsSub?.cancel();
     _messageController.dispose();
-    _userSearchController.dispose();
 
     super.dispose();
   }
@@ -1734,23 +1280,18 @@ class _RideScreenState extends State<RideScreen> {
         if (point is GeoPoint) toLatLng(point),
     ];
 
-    final endPoint = data['end'] is GeoPoint
-        ? toLatLng(data['end'] as GeoPoint)
+    final endPoint =
+    data['end'] is GeoPoint ? toLatLng(data['end'] as GeoPoint) : null;
+
+    final pickupPoint = data['pickup'] is GeoPoint
+        ? toLatLng(data['pickup'] as GeoPoint)
         : null;
+
+    final seatsLeft = (maxMembers - members.length).clamp(0, 99);
 
     final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
 
-    final markers = <Marker>[// SHARED PICKUP POINTS
-      for (final entry in _pickupPoints.entries)
-        if (entry.value['point'] is GeoPoint)
-          _marker(
-            toLatLng(entry.value['point'] as GeoPoint),
-            Icons.location_on,
-            Colors.teal,
-            entry.key == _user.uid
-                ? 'Your Pickup'
-                : 'Pickup ${entry.key.length > 5 ? entry.key.substring(0, 5) : entry.key}',
-          ),
+    final markers = <Marker>[
       if (endPoint != null)
         _marker(
           endPoint,
@@ -1758,7 +1299,13 @@ class _RideScreenState extends State<RideScreen> {
           Colors.red,
           'Destination',
         ),
-
+      if (pickupPoint != null)
+        _marker(
+          pickupPoint,
+          Icons.location_on,
+          Colors.teal,
+          'Pickup point',
+        ),
       for (final entry in _others.entries)
         if (entry.value['point'] is GeoPoint)
           _marker(
@@ -1766,12 +1313,9 @@ class _RideScreenState extends State<RideScreen> {
             entry.key == driverId
                 ? Icons.directions_car
                 : Icons.person_pin_circle,
-            entry.key == driverId
-                ? Colors.deepPurple
-                : Colors.deepOrange,
+            entry.key == driverId ? Colors.deepPurple : Colors.deepOrange,
             entry.value['name']?.toString() ?? 'Member',
           ),
-
       if (_myLocation != null)
         _marker(
           _myLocation!,
@@ -1780,6 +1324,8 @@ class _RideScreenState extends State<RideScreen> {
           'You',
         ),
     ];
+
+    final isMember = members.contains(_user.uid);
 
     return Scaffold(
       appBar: AppBar(
@@ -1809,39 +1355,14 @@ class _RideScreenState extends State<RideScreen> {
           ],
         ),
         actions: [
-          StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-            stream: _notificationsStream,
-            builder: (context, snapshot) {
-              final unread = snapshot.data?.docs
-                  .where((doc) => doc.data()['read'] != true)
-                  .length ??
-                  0;
-              return IconButton(
-                tooltip: 'Notifications',
-                onPressed: _openNotifications,
-                icon: Badge(
-                  isLabelVisible: unread > 0,
-                  label: Text(unread > 99 ? '99+' : '$unread'),
-                  child: const Icon(Icons.notifications_outlined),
-                ),
-              );
-            },
-          ),
-          if (active && _isDriver)
-            IconButton(
-              tooltip: 'Invite passengers',
-              onPressed: _openUserSearch,
-              icon: const Icon(Icons.share),
-            ),
-
+          if (isMember) _notificationBell(),
           if (active && _isDriver)
             Padding(
               padding: const EdgeInsets.only(right: 8),
               child: TextButton.icon(
                 style: TextButton.styleFrom(
                   foregroundColor: scheme.error,
-                  backgroundColor:
-                  scheme.errorContainer.withValues(alpha: 0.5),
+                  backgroundColor: scheme.errorContainer.withValues(alpha: 0.5),
                 ),
                 onPressed: _endingRide ? null : _endRide,
                 icon: _endingRide
@@ -1850,15 +1371,13 @@ class _RideScreenState extends State<RideScreen> {
                 label: const Text('End Ride'),
               ),
             ),
-
           if (active && !_isDriver)
             Padding(
               padding: const EdgeInsets.only(right: 8),
               child: TextButton.icon(
                 style: TextButton.styleFrom(
                   foregroundColor: scheme.error,
-                  backgroundColor:
-                  scheme.errorContainer.withValues(alpha: 0.5),
+                  backgroundColor: scheme.errorContainer.withValues(alpha: 0.5),
                 ),
                 onPressed: _leavingRide ? null : _leaveRide,
                 icon: _leavingRide
@@ -1869,7 +1388,6 @@ class _RideScreenState extends State<RideScreen> {
             ),
         ],
       ),
-
       body: Column(
         children: [
           if (!active)
@@ -1935,6 +1453,43 @@ class _RideScreenState extends State<RideScreen> {
             ),
           ),
 
+          // VEHICLE DETAILS + SEATS
+          if (data['vehicleName'] != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              color: scheme.surfaceContainerLow,
+              child: Row(
+                children: [
+                  const Icon(Icons.directions_car_rounded, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${data['vehicleName']}  \u2022  ${data['vehicleNumber'] ?? ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    !active
+                        ? ''
+                        : seatsLeft == 0
+                        ? 'Full'
+                        : '$seatsLeft seat${seatsLeft == 1 ? '' : 's'} left',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: seatsLeft == 0 ? scheme.error : Colors.green,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
           // MAP
           Expanded(
             flex: keyboardOpen ? 1 : 3,
@@ -1964,7 +1519,6 @@ class _RideScreenState extends State<RideScreen> {
                       'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                       userAgentPackageName: 'com.pubsub.pubsub_chat',
                     ),
-
                     if (route.length >= 2)
                       PolylineLayer(
                         polylines: [
@@ -1977,15 +1531,12 @@ class _RideScreenState extends State<RideScreen> {
                           ),
                         ],
                       ),
-
                     MarkerLayer(markers: markers),
-
                     const SimpleAttributionWidget(
                       source: Text('OpenStreetMap contributors'),
                     ),
                   ],
                 ),
-
                 Positioned(
                   top: 10,
                   left: 10,
@@ -1994,7 +1545,6 @@ class _RideScreenState extends State<RideScreen> {
                     sharing: _myLocation != null,
                   ),
                 ),
-
                 Positioned(
                   right: 10,
                   top: 10,
@@ -2011,6 +1561,14 @@ class _RideScreenState extends State<RideScreen> {
                         tooltip: 'Go to my location',
                         onPressed: () => _focusMember(_user.uid),
                       ),
+                      if (pickupPoint != null) ...[
+                        const SizedBox(height: 8),
+                        _mapButton(
+                          icon: Icons.place_rounded,
+                          tooltip: 'Go to pickup point',
+                          onPressed: () => _focusPickup(pickupPoint),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -2029,9 +1587,6 @@ class _RideScreenState extends State<RideScreen> {
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
               decoration: BoxDecoration(
                 color: scheme.surfaceContainerLow,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(0),
-                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2065,21 +1620,9 @@ class _RideScreenState extends State<RideScreen> {
                           ),
                         ),
                       ),
-                      const Spacer(),
-                      if (active && _isDriver)
-                        TextButton.icon(
-                          onPressed: _openUserSearch,
-                          icon: const Icon(
-                            Icons.person_add_alt_1,
-                            size: 18,
-                          ),
-                          label: const Text('Invite'),
-                        ),
                     ],
                   ),
-
                   const SizedBox(height: 8),
-
                   SizedBox(
                     height: 108,
                     child: ListView.builder(
@@ -2094,22 +1637,13 @@ class _RideScreenState extends State<RideScreen> {
                       },
                     ),
                   ),
-                  if (active && !_isDriver) ...[
-                    const SizedBox(height: 10),
-
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: _choosePickupPoint,
-                        icon: const Icon(Icons.location_on_outlined),
-                        label: const Text('Set Pickup Point'),
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
           ),
+
+          // PASSENGER REQUESTS (driver only)
+          if (active && _isDriver && !keyboardOpen) _requestsPanel(),
 
           const Divider(height: 1),
 
@@ -2136,8 +1670,7 @@ class _RideScreenState extends State<RideScreen> {
           // CHAT MESSAGES
           Expanded(
             flex: 2,
-            child: StreamBuilder<
-                QuerySnapshot<Map<String, dynamic>>>(
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream: _messagesStream,
               builder: (context, snapshot) {
                 if (snapshot.hasError && !snapshot.hasData) {
@@ -2181,7 +1714,7 @@ class _RideScreenState extends State<RideScreen> {
           ),
 
           // MESSAGE INPUT
-          if (active && members.contains(_user.uid))
+          if (active && isMember)
             SafeArea(
               top: false,
               child: Padding(
@@ -2191,8 +1724,7 @@ class _RideScreenState extends State<RideScreen> {
                     Expanded(
                       child: TextField(
                         controller: _messageController,
-                        textCapitalization:
-                        TextCapitalization.sentences,
+                        textCapitalization: TextCapitalization.sentences,
                         textInputAction: TextInputAction.send,
                         minLines: 1,
                         maxLines: 3,

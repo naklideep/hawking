@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui';
@@ -13,6 +12,10 @@ import 'package:provider/provider.dart';
 
 import '../../providers/auth_provider.dart';
 import '../../services/ride_service.dart';
+import 'ride_details_sheet.dart'; // adjust path if you place it elsewhere
+
+// The three locations a driver sets for a ride.
+enum _RideField { start, destination, pickup }
 
 class CreateRideScreen extends StatefulWidget {
   const CreateRideScreen({super.key});
@@ -26,14 +29,19 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   final MapController _mapController = MapController();
 
   final TextEditingController _titleController = TextEditingController();
-  final TextEditingController _pickupController = TextEditingController();
+  final TextEditingController _startController = TextEditingController();
   final TextEditingController _destinationController =
   TextEditingController();
+  final TextEditingController _pickupController = TextEditingController();
 
   static const LatLng _defaultCenter = LatLng(21.1702, 72.8311);
 
   LatLng? _start;
   LatLng? _end;
+  LatLng? _pickup;
+
+  // Field the driver chose to (re)set. null = fill the next empty field.
+  _RideField? _target;
 
   List<LatLng> _routePoints = [];
 
@@ -41,22 +49,122 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   bool _gettingLocation = false;
   bool _searching = false;
 
-  String? _searchingField;
-  String? _searchError;
+  _RideField? _searchingField;
 
   Timer? _routeDebounce;
+
+  // --------------------------------------------------
+  // FIELD HELPERS
+  // --------------------------------------------------
+
+  LatLng? _pointOf(_RideField field) {
+    switch (field) {
+      case _RideField.start:
+        return _start;
+      case _RideField.destination:
+        return _end;
+      case _RideField.pickup:
+        return _pickup;
+    }
+  }
+
+  TextEditingController _controllerOf(_RideField field) {
+    switch (field) {
+      case _RideField.start:
+        return _startController;
+      case _RideField.destination:
+        return _destinationController;
+      case _RideField.pickup:
+        return _pickupController;
+    }
+  }
+
+  String _nameOf(_RideField field) {
+    switch (field) {
+      case _RideField.start:
+        return 'start point';
+      case _RideField.destination:
+        return 'destination';
+      case _RideField.pickup:
+        return 'pickup point';
+    }
+  }
+
+  String _markerLabelOf(_RideField field) {
+    switch (field) {
+      case _RideField.start:
+        return 'START';
+      case _RideField.destination:
+        return 'DESTINATION';
+      case _RideField.pickup:
+        return 'PICKUP';
+    }
+  }
+
+  Color _colorOf(_RideField field) {
+    switch (field) {
+      case _RideField.start:
+        return const Color(0xFF22A477);
+      case _RideField.destination:
+        return const Color(0xFFE45C67);
+      case _RideField.pickup:
+        return const Color(0xFFF29D38);
+    }
+  }
+
+  IconData _iconOf(_RideField field) {
+    switch (field) {
+      case _RideField.start:
+        return Icons.trip_origin_rounded;
+      case _RideField.destination:
+        return Icons.location_on_rounded;
+      case _RideField.pickup:
+        return Icons.hail_rounded;
+    }
+  }
+
+  // Call inside setState.
+  void _setPoint(_RideField field, LatLng point, String text) {
+    switch (field) {
+      case _RideField.start:
+        _start = point;
+        break;
+      case _RideField.destination:
+        _end = point;
+        break;
+      case _RideField.pickup:
+        _pickup = point;
+        break;
+    }
+
+    _controllerOf(field).text = text;
+  }
+
+  // Which field the next map tap / current-location press fills.
+  _RideField? _tapTarget() {
+    if (_target != null) return _target;
+    if (_start == null) return _RideField.start;
+    if (_end == null) return _RideField.destination;
+    if (_pickup == null) return _RideField.pickup;
+    return null;
+  }
+
+  bool get _allSelected => _start != null && _end != null && _pickup != null;
+
   String _coordinateText(LatLng? point) {
     if (point == null) return 'Not selected';
 
     return '${point.latitude.toStringAsFixed(5)}, '
         '${point.longitude.toStringAsFixed(5)}';
   }
+
   @override
   void dispose() {
     _routeDebounce?.cancel();
     _titleController.dispose();
-    _pickupController.dispose();
+    _startController.dispose();
     _destinationController.dispose();
+    _pickupController.dispose();
     super.dispose();
   }
 
@@ -67,33 +175,39 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   void _onMapTap(TapPosition tapPosition, LatLng point) {
     if (_saving) return;
 
+    final field = _tapTarget();
+
+    if (field == null) {
+      _showMessage('Tap a field in the panel to change that location.');
+      return;
+    }
+
     setState(() {
-      if (_start == null || _end != null) {
-        _start = point;
-        _end = null;
-        _pickupController.text = _coordinateText(point);
-        _destinationController.clear();
-        _routePoints.clear();
-      } else {
-        _end = point;
-        _destinationController.text = _coordinateText(point);
-      }
+      _setPoint(field, point, _coordinateText(point));
+      _target = null;
     });
 
-    _updateRoutePreview();
+    if (field != _RideField.pickup) _updateRoutePreview();
   }
 
-  void _clearLocation(bool isPickup) {
+  void _clearLocation(_RideField field) {
     setState(() {
-      if (isPickup) {
-        _start = null;
-        _pickupController.clear();
-      } else {
-        _end = null;
-        _destinationController.clear();
+      switch (field) {
+        case _RideField.start:
+          _start = null;
+          break;
+        case _RideField.destination:
+          _end = null;
+          break;
+        case _RideField.pickup:
+          _pickup = null;
+          break;
       }
 
-      _routePoints.clear();
+      _controllerOf(field).clear();
+      _target = field;
+
+      if (field != _RideField.pickup) _routePoints.clear();
     });
   }
 
@@ -101,7 +215,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   // PLACE SEARCH - OPENSTREETMAP NOMINATIM
   // --------------------------------------------------
 
-  Future<void> _searchPlace(String query, bool isPickup) async {
+  Future<void> _searchPlace(String query, _RideField field) async {
     if (query.trim().length < 3) {
       _showMessage('Enter at least 3 characters to search.');
       return;
@@ -109,8 +223,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
     setState(() {
       _searching = true;
-      _searchingField = isPickup ? 'pickup' : 'destination';
-      _searchError = null;
+      _searchingField = field;
     });
 
     try {
@@ -141,19 +254,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       if (!mounted) return;
 
       if (results.isEmpty) {
-        setState(() {
-          _searchError = 'No places found. Try another search.';
-        });
+        _showMessage('No places found. Try another search.');
         return;
       }
 
-      await _showSearchResults(results, isPickup);
+      await _showSearchResults(results, field);
     } catch (e) {
       if (!mounted) return;
 
-      setState(() {
-        _searchError = 'Could not search locations. Please try again.';
-      });
+      _showMessage('Could not search locations. Please try again.');
     } finally {
       if (mounted) {
         setState(() {
@@ -166,7 +275,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
   Future<void> _showSearchResults(
       List<dynamic> results,
-      bool isPickup,
+      _RideField field,
       ) async {
     await showModalBottomSheet(
       context: context,
@@ -200,18 +309,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                   padding: const EdgeInsets.fromLTRB(22, 20, 22, 12),
                   child: Row(
                     children: [
-                      Icon(
-                        isPickup
-                            ? Icons.trip_origin_rounded
-                            : Icons.location_on_rounded,
-                        color: isPickup
-                            ? const Color(0xFF22A477)
-                            : const Color(0xFFE45C67),
-                      ),
+                      Icon(_iconOf(field), color: _colorOf(field)),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'Select ${isPickup ? 'pickup' : 'destination'}',
+                          'Select ${_nameOf(field)}',
                           style: const TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.w800,
@@ -228,8 +330,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                     shrinkWrap: true,
                     padding: const EdgeInsets.all(16),
                     itemCount: results.length,
-                    separatorBuilder: (_, __) =>
-                    const SizedBox(height: 8),
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final item = results[index];
                       final name = item['display_name']?.toString() ??
@@ -270,7 +371,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                           ),
                           onTap: () {
                             Navigator.pop(sheetContext);
-                            _selectPlace(point, name, isPickup);
+                            _selectPlace(point, name, field);
                           },
                         ),
                       );
@@ -288,20 +389,16 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   void _selectPlace(
       LatLng point,
       String name,
-      bool isPickup,
+      _RideField field,
       ) {
     setState(() {
-      if (isPickup) {
-        _start = point;
-        _pickupController.text = name;
-      } else {
-        _end = point;
-        _destinationController.text = name;
-      }
+      _setPoint(field, point, name);
+      _target = null;
     });
 
     _moveToSelection(point);
-    _updateRoutePreview();
+
+    if (field != _RideField.pickup) _updateRoutePreview();
   }
 
   // --------------------------------------------------
@@ -314,15 +411,13 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     setState(() => _gettingLocation = true);
 
     try {
-      final serviceEnabled =
-      await Geolocator.isLocationServiceEnabled();
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
 
       if (!serviceEnabled) {
         throw Exception('Please enable location services.');
       }
 
-      LocationPermission permission =
-      await Geolocator.checkPermission();
+      LocationPermission permission = await Geolocator.checkPermission();
 
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -342,13 +437,18 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         position.longitude,
       );
 
+      // Fills the field being edited, or the next empty one
+      // (the start point when everything is already set).
+      final field = _tapTarget() ?? _RideField.start;
+
       setState(() {
-        _start = point;
-        _pickupController.text = 'Current location';
+        _setPoint(field, point, 'Current location');
+        _target = null;
       });
 
       _moveToSelection(point);
-      _updateRoutePreview();
+
+      if (field != _RideField.pickup) _updateRoutePreview();
     } catch (e) {
       if (mounted) {
         _showMessage(
@@ -367,7 +467,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   }
 
   // --------------------------------------------------
-  // OSRM ROUTE PREVIEW
+  // OSRM ROUTE PREVIEW (start -> destination)
   // --------------------------------------------------
 
   void _updateRoutePreview() {
@@ -427,7 +527,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         _mapController.fitCamera(
           CameraFit.bounds(
             bounds: bounds,
-            padding: const EdgeInsets.fromLTRB(45, 170, 45, 300),
+            padding: const EdgeInsets.fromLTRB(45, 170, 45, 360),
           ),
         );
       }
@@ -437,17 +537,19 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   }
 
   // --------------------------------------------------
-  // CREATE RIDE - EXISTING RIDESERVICE FLOW
+  // CREATE RIDE
   // --------------------------------------------------
 
   Future<void> _createRide() async {
-    if (_start == null || _end == null) {
-      _showMessage('Please select pickup and destination.');
+    if (!_allSelected) {
+      _showMessage(
+        'Please select the start point, destination and pickup point.',
+      );
       return;
     }
 
     if (_start == _end) {
-      _showMessage('Pickup and destination cannot be the same.');
+      _showMessage('Start point and destination cannot be the same.');
       return;
     }
 
@@ -457,6 +559,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       _showMessage('Please log in before creating a ride.');
       return;
     }
+
+    // Ask for vehicle details and seats BEFORE the saving spinner, so
+    // backing out of the sheet never leaves the button stuck.
+    final details = await collectRideDetails(
+      context,
+      pickup: _pickup!,
+    );
+
+    if (details == null || !mounted) return;
 
     setState(() => _saving = true);
 
@@ -468,16 +579,23 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             : _titleController.text.trim(),
         _start!,
         _end!,
+        pickup: details.pickup,
+        vehicleName: details.vehicleName,
+        vehicleNumber: details.vehicleNumber,
+        seats: details.seats,
       );
 
       if (!mounted) return;
 
       context.pushReplacement('/ride/$rideId');
     } catch (e) {
+      debugPrint('CREATE RIDE FAILED: $e');
+
       if (!mounted) return;
 
       _showMessage(
         e.toString().replaceFirst('Exception: ', ''),
+        long: true,
       );
     } finally {
       if (mounted) {
@@ -486,10 +604,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     }
   }
 
-  void _showMessage(String message) {
+  void _showMessage(String message, {bool long = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
+        duration: Duration(seconds: long ? 8 : 4),
         behavior: SnackBarBehavior.floating,
         backgroundColor: const Color(0xFF26334D),
         shape: RoundedRectangleBorder(
@@ -503,13 +622,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   // MAP MARKERS
   // --------------------------------------------------
 
-  Marker _buildMarker(
-      LatLng point,
-      Color color,
-      String label,
-      ) {
+  Marker _buildMarker(_RideField field) {
+    final color = _colorOf(field);
+
     return Marker(
-      point: point,
+      point: _pointOf(field)!,
       width: 100,
       height: 78,
       alignment: Alignment.topCenter,
@@ -532,7 +649,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
               ],
             ),
             child: Text(
-              label,
+              _markerLabelOf(field),
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 10,
@@ -572,8 +689,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             ),
             boxShadow: [
               BoxShadow(
-                color: const Color(0xFF425A91)
-                    .withValues(alpha: 0.10),
+                color: const Color(0xFF425A91).withValues(alpha: 0.10),
                 blurRadius: 24,
                 offset: const Offset(0, 8),
               ),
@@ -585,20 +701,13 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     );
   }
 
-  Widget _locationField({
-    required bool isPickup,
-  }) {
-    final controller =
-    isPickup ? _pickupController : _destinationController;
+  Widget _locationField(_RideField field) {
+    final controller = _controllerOf(field);
+    final selected = _pointOf(field) != null;
+    final color = _colorOf(field);
+    final isTarget = _target == field;
 
-    final selected = isPickup ? _start != null : _end != null;
-
-    final color = isPickup
-        ? const Color(0xFF22A477)
-        : const Color(0xFFE45C67);
-
-    final isLoading = _searching &&
-        _searchingField == (isPickup ? 'pickup' : 'destination');
+    final isLoading = _searching && _searchingField == field;
 
     return Row(
       children: [
@@ -606,16 +715,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
           width: 38,
           height: 38,
           decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.10),
+            color: color.withValues(alpha: isTarget ? 0.25 : 0.10),
             borderRadius: BorderRadius.circular(12),
+            border: isTarget ? Border.all(color: color, width: 1.5) : null,
           ),
-          child: Icon(
-            isPickup
-                ? Icons.trip_origin_rounded
-                : Icons.location_on_rounded,
-            color: color,
-            size: 20,
-          ),
+          child: Icon(_iconOf(field), color: color, size: 20),
         ),
         const SizedBox(width: 11),
         Expanded(
@@ -623,16 +727,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             controller: controller,
             enabled: !_saving,
             textInputAction: TextInputAction.search,
-            onSubmitted: (value) => _searchPlace(value, isPickup),
+            onTap: () => setState(() => _target = field),
+            onSubmitted: (value) => _searchPlace(value, field),
             style: const TextStyle(
               color: Color(0xFF26334D),
               fontSize: 13,
               fontWeight: FontWeight.w600,
             ),
             decoration: InputDecoration(
-              hintText: isPickup
-                  ? 'Search pickup location'
-                  : 'Search destination',
+              hintText: 'Search ${_nameOf(field)}',
               hintStyle: const TextStyle(
                 color: Color(0xFF9AA4B8),
                 fontSize: 13,
@@ -653,9 +756,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         else if (selected)
           IconButton(
             visualDensity: VisualDensity.compact,
-            onPressed: _saving
-                ? null
-                : () => _clearLocation(isPickup),
+            onPressed: _saving ? null : () => _clearLocation(field),
             icon: const Icon(
               Icons.close_rounded,
               color: Color(0xFF8993A7),
@@ -665,9 +766,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         else
           IconButton(
             visualDensity: VisualDensity.compact,
-            onPressed: _saving
-                ? null
-                : () => _searchPlace(controller.text, isPickup),
+            onPressed:
+            _saving ? null : () => _searchPlace(controller.text, field),
             icon: const Icon(
               Icons.search_rounded,
               color: Color(0xFF5577D9),
@@ -676,6 +776,39 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
           ),
       ],
     );
+  }
+
+  Widget _connector() {
+    return Padding(
+      padding: const EdgeInsets.only(left: 18),
+      child: Row(
+        children: [
+          Container(
+            width: 1.5,
+            height: 14,
+            color: const Color(0xFFD9DEEA),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Text that tells the driver what the next map tap will set.
+  String _statusText() {
+    final field = _tapTarget();
+
+    if (field == null) return 'All locations selected';
+
+    if (_target != null) return 'Tap the map to set the ${_nameOf(field)}';
+
+    switch (field) {
+      case _RideField.start:
+        return 'Choose your start point';
+      case _RideField.destination:
+        return 'Now choose your destination';
+      case _RideField.pickup:
+        return 'Finally, choose where passengers will meet you';
+    }
   }
 
   Widget _locationPanel() {
@@ -688,7 +821,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             children: [
               const Expanded(
                 child: Text(
-                  'Your route',
+                  'Your ride',
                   style: TextStyle(
                     fontSize: 17,
                     fontWeight: FontWeight.w800,
@@ -696,7 +829,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                   ),
                 ),
               ),
-              if (_start != null && _end != null)
+              if (_allSelected)
                 const Text(
                   'READY',
                   style: TextStyle(
@@ -708,24 +841,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                 ),
             ],
           ),
-          const SizedBox(height: 15),
-          _locationField(isPickup: true),
-          Padding(
-            padding: const EdgeInsets.only(left: 18),
-            child: Row(
-              children: [
-                Container(
-                  width: 1.5,
-                  height: 17,
-                  color: const Color(0xFFD9DEEA),
-                ),
-              ],
-            ),
-          ),
-          _locationField(isPickup: false),
-          const SizedBox(height: 12),
+          const SizedBox(height: 13),
+          _locationField(_RideField.start),
+          _connector(),
+          _locationField(_RideField.destination),
+          _connector(),
+          _locationField(_RideField.pickup),
+          const SizedBox(height: 10),
           const Divider(height: 1, color: Color(0xFFE9ECF3)),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           Row(
             children: [
               const Icon(
@@ -736,13 +860,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  _start == null
-                      ? 'Choose your pickup point'
-                      : _end == null
-                      ? 'Now choose your destination'
-                      : _routePoints.isNotEmpty
-                      ? 'Route preview ready'
-                      : 'Locations selected',
+                  _statusText(),
                   style: const TextStyle(
                     fontSize: 12,
                     color: Color(0xFF7E8AA3),
@@ -757,9 +875,12 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                   setState(() {
                     _start = null;
                     _end = null;
+                    _pickup = null;
+                    _target = null;
                     _routePoints.clear();
-                    _pickupController.clear();
+                    _startController.clear();
                     _destinationController.clear();
+                    _pickupController.clear();
                   });
                 },
                 child: const Text(
@@ -772,7 +893,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           TextField(
             controller: _titleController,
             enabled: !_saving,
@@ -795,14 +916,12 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 13),
+          const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
             height: 52,
             child: FilledButton.icon(
-              onPressed: _start == null || _end == null || _saving
-                  ? null
-                  : _createRide,
+              onPressed: !_allSelected || _saving ? null : _createRide,
               style: FilledButton.styleFrom(
                 backgroundColor: const Color(0xFF526FD1),
                 disabledBackgroundColor: const Color(0xFFD5DCEC),
@@ -916,18 +1035,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                   ),
                 MarkerLayer(
                   markers: [
-                    if (_start != null)
-                      _buildMarker(
-                        _start!,
-                        const Color(0xFF22A477),
-                        'PICKUP',
-                      ),
-                    if (_end != null)
-                      _buildMarker(
-                        _end!,
-                        const Color(0xFFE45C67),
-                        'DESTINATION',
-                      ),
+                    for (final field in _RideField.values)
+                      if (_pointOf(field) != null) _buildMarker(field),
                   ],
                 ),
                 const SimpleAttributionWidget(
@@ -974,7 +1083,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
           ),
 
           // Map selection hint
-          if (_start == null || _end == null)
+          if (!_allSelected || _target != null)
             Positioned(
               top: 16,
               left: 16,
@@ -994,9 +1103,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                     const SizedBox(width: 9),
                     Expanded(
                       child: Text(
-                        _start == null
-                            ? 'Search or tap the map to select pickup'
-                            : 'Search or tap the map to select destination',
+                        'Search or tap the map: ${_statusText()}',
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,

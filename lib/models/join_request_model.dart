@@ -2,13 +2,16 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 class JoinRequestModel {
   final String id;
-  final String userId;
+  final String userId; // the passenger
   final String userName;
   final String userEmail;
   final String? userPhotoUrl;
-  final String targetType; // 'channel' or 'group'
+  final String targetType; // 'channel', 'group' or 'ride'
   final String targetId;
   final String targetName;
+  final String ownerId; // driver/owner of the target
+  final String direction; // 'invite' (owner -> user) or 'request' (user -> owner)
+  final String? message; // optional note from passenger
   final String status; // 'pending', 'approved', 'rejected'
   final String? reviewedBy;
   final String? rejectionReason;
@@ -24,12 +27,18 @@ class JoinRequestModel {
     required this.targetType,
     required this.targetId,
     required this.targetName,
+    this.ownerId = '',
+    this.direction = 'invite',
+    this.message,
     this.status = 'pending',
     this.reviewedBy,
     this.rejectionReason,
     required this.createdAt,
     this.reviewedAt,
   });
+
+  bool get isInvite => direction == 'invite';
+  bool get isRideRequest => direction == 'request';
 
   factory JoinRequestModel.fromMap(Map<String, dynamic> map, {String? id}) {
     return JoinRequestModel(
@@ -41,11 +50,15 @@ class JoinRequestModel {
       targetType: map['targetType'] as String? ?? 'channel',
       targetId: map['targetId'] as String? ?? '',
       targetName: map['targetName'] as String? ?? '',
+      ownerId: map['ownerId'] as String? ?? '',
+      direction: map['direction'] as String? ?? 'invite',
+      message: map['message'] as String?,
       status: map['status'] as String? ?? 'pending',
       reviewedBy: map['reviewedBy'] as String?,
       rejectionReason: map['rejectionReason'] as String?,
       createdAt: _toDateTime(map['createdAt']),
-      reviewedAt: map['reviewedAt'] != null ? _toDateTime(map['reviewedAt']) : null,
+      reviewedAt:
+      map['reviewedAt'] != null ? _toDateTime(map['reviewedAt']) : null,
     );
   }
 
@@ -54,41 +67,44 @@ class JoinRequestModel {
     return JoinRequestModel.fromMap(data, id: doc.id);
   }
 
-  Map<String, dynamic> toMap() {
-    return {
-      'id': id,
-      'userId': userId,
-      'userName': userName,
-      'userEmail': userEmail,
-      'userPhotoUrl': userPhotoUrl,
-      'targetType': targetType,
-      'targetId': targetId,
-      'targetName': targetName,
-      'status': status,
-      'reviewedBy': reviewedBy,
-      'rejectionReason': rejectionReason,
-      'createdAt': Timestamp.fromDate(createdAt),
-      'reviewedAt': reviewedAt != null ? Timestamp.fromDate(reviewedAt!) : null,
-    };
-  }
+  Map<String, dynamic> toMap() => {
+    'id': id,
+    'userId': userId,
+    'userName': userName,
+    'userEmail': userEmail,
+    'userPhotoUrl': userPhotoUrl,
+    'targetType': targetType,
+    'targetId': targetId,
+    'targetName': targetName,
+    'ownerId': ownerId,
+    'direction': direction,
+    'message': message,
+    'status': status,
+    'reviewedBy': reviewedBy,
+    'rejectionReason': rejectionReason,
+    'createdAt': Timestamp.fromDate(createdAt),
+    'reviewedAt':
+    reviewedAt != null ? Timestamp.fromDate(reviewedAt!) : null,
+  };
 
-  Map<String, dynamic> toCreateMap() {
-    return {
-      'id': id,
-      'userId': userId,
-      'userName': userName,
-      'userEmail': userEmail,
-      'userPhotoUrl': userPhotoUrl,
-      'targetType': targetType,
-      'targetId': targetId,
-      'targetName': targetName,
-      'status': status,
-      'reviewedBy': reviewedBy,
-      'rejectionReason': rejectionReason,
-      'createdAt': FieldValue.serverTimestamp(),
-      'reviewedAt': null,
-    };
-  }
+  Map<String, dynamic> toCreateMap() => {
+    'id': id,
+    'userId': userId,
+    'userName': userName,
+    'userEmail': userEmail,
+    'userPhotoUrl': userPhotoUrl,
+    'targetType': targetType,
+    'targetId': targetId,
+    'targetName': targetName,
+    'ownerId': ownerId,
+    'direction': direction,
+    'message': message,
+    'status': status,
+    'reviewedBy': reviewedBy,
+    'rejectionReason': rejectionReason,
+    'createdAt': FieldValue.serverTimestamp(),
+    'reviewedAt': null,
+  };
 
   JoinRequestModel copyWith({
     String? id,
@@ -99,6 +115,9 @@ class JoinRequestModel {
     String? targetType,
     String? targetId,
     String? targetName,
+    String? ownerId,
+    String? direction,
+    String? message,
     String? status,
     String? reviewedBy,
     String? rejectionReason,
@@ -114,6 +133,9 @@ class JoinRequestModel {
       targetType: targetType ?? this.targetType,
       targetId: targetId ?? this.targetId,
       targetName: targetName ?? this.targetName,
+      ownerId: ownerId ?? this.ownerId,
+      direction: direction ?? this.direction,
+      message: message ?? this.message,
       status: status ?? this.status,
       reviewedBy: reviewedBy ?? this.reviewedBy,
       rejectionReason: rejectionReason ?? this.rejectionReason,

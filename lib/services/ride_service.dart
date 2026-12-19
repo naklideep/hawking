@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 
-const String inviteBase = 'pubsubride://app';
+import '../models/join_request_model.dart'; // adjust path if needed
+
 const int defaultMaxMembers = 4;
 
 LatLng toLatLng(GeoPoint point) {
@@ -18,84 +18,36 @@ GeoPoint toGeo(LatLng point) {
   return GeoPoint(point.latitude, point.longitude);
 }
 
-// Calculates the shortest distance from a point to a route.
-double distanceToRouteMeters(LatLng point, List<LatLng> route) {
-  if (route.length < 2) {
-    return double.infinity;
-  }
-
-  const earthRadius = 6371000.0;
-
-  final referenceLat = point.latitude * math.pi / 180.0;
-  final cosLat = math.cos(referenceLat);
-
-  double x(double longitude) {
-    return earthRadius * longitude * math.pi / 180.0 * cosLat;
-  }
-
-  double y(double latitude) {
-    return earthRadius * latitude * math.pi / 180.0;
-  }
-
-  final px = x(point.longitude);
-  final py = y(point.latitude);
-
-  var minimumDistance = double.infinity;
-
-  for (var i = 0; i < route.length - 1; i++) {
-    final ax = x(route[i].longitude);
-    final ay = y(route[i].latitude);
-
-    final bx = x(route[i + 1].longitude);
-    final by = y(route[i + 1].latitude);
-
-    final dx = bx - ax;
-    final dy = by - ay;
-
-    final lengthSquared = dx * dx + dy * dy;
-
-    final t = lengthSquared == 0
-        ? 0.0
-        : (((px - ax) * dx + (py - ay) * dy) / lengthSquared).clamp(0.0, 1.0);
-
-    final nearestX = ax + t * dx;
-    final nearestY = ay + t * dy;
-
-    final distance = math.sqrt(
-      math.pow(px - nearestX, 2) + math.pow(py - nearestY, 2),
-    );
-
-    if (distance < minimumDistance) {
-      minimumDistance = distance;
-    }
-  }
-
-  return minimumDistance;
-}
-
 class RideService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
   CollectionReference<Map<String, dynamic>> get rides =>
       _firestore.collection('rides');
 
-  CollectionReference<Map<String, dynamic>> get invitations =>
-      _firestore.collection('rideInvitations');
-
+  // Must match the collection name used in firestore.rules.
   CollectionReference<Map<String, dynamic>> get joinRequests =>
       _firestore.collection('rideJoinRequests');
 
+  // ---------------------------------------------------------------------------
+  // ROUTE
+  // ---------------------------------------------------------------------------
+
   // Fetch the actual road route from OSRM.
-  Future<List<LatLng>?> fetchRoute(LatLng start, LatLng end) async {
+  Future<List<LatLng>?> fetchRoute(
+      LatLng start,
+      LatLng end,
+      ) async {
     try {
       final url = Uri.parse(
         'https://router.project-osrm.org/route/v1/driving/'
-        '${start.longitude},${start.latitude};'
-        '${end.longitude},${end.latitude}'
-        '?overview=full&geometries=geojson',
+            '${start.longitude},${start.latitude};'
+            '${end.longitude},${end.latitude}'
+            '?overview=full&geometries=geojson',
       );
 
-      final response = await http.get(url).timeout(const Duration(seconds: 12));
+      final response = await http.get(url).timeout(
+        const Duration(seconds: 12),
+      );
 
       if (response.statusCode != 200) {
         debugPrint('OSRM HTTP error: ${response.statusCode}');
@@ -147,6 +99,11 @@ class RideService {
         points.add(destination);
       }
 
+      // Rules allow at most 500 route points.
+      if (points.length > 500) {
+        points.removeRange(499, points.length - 1);
+      }
+
       return points;
     } catch (e) {
       debugPrint('OSRM route calculation failed: $e');
@@ -156,10 +113,10 @@ class RideService {
 
   // Calculate and update the route in the background.
   Future<void> _updateRouteInBackground(
-    String rideId,
-    LatLng start,
-    LatLng end,
-  ) async {
+      String rideId,
+      LatLng start,
+      LatLng end,
+      ) async {
     try {
       debugPrint('RIDE: Background route calculation started');
 
@@ -170,27 +127,46 @@ class RideService {
         return;
       }
 
-      await rides.doc(rideId).update({'route': roadRoute.map(toGeo).toList()});
+      await rides.doc(rideId).update({
+        'route': roadRoute.map(toGeo).toList(),
+      });
 
       debugPrint('RIDE: Background route updated successfully');
     } catch (e) {
+      // The ride has already been created.
+      // A route failure must not undo ride creation.
       debugPrint('RIDE: Background route update failed: $e');
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // DRIVER: CREATE / END RIDE
+  // ---------------------------------------------------------------------------
+
   // Create ride immediately, then calculate road route separately.
   Future<String> createRide(
-    String uid,
-    String title,
-    LatLng start,
-    LatLng end,
-  ) async {
+      String uid,
+      String title,
+      LatLng start,
+      LatLng end, {
+        required LatLng pickup,
+        required String vehicleName,
+        required String vehicleNumber,
+        required int seats,
+      }) async {
     if (uid.trim().isEmpty) {
       throw Exception('You must be logged in to create a ride.');
+    }
+    if (vehicleName.trim().isEmpty || vehicleNumber.trim().isEmpty) {
+      throw Exception('Please enter the vehicle details.');
+    }
+    if (seats < 1 || seats > 7) {
+      throw Exception('Seats must be between 1 and 7.');
     }
 
     debugPrint('RIDE: Saving ride immediately');
 
+    // Temporary straight-line route.
     final fallbackRoute = [start, end];
 
     final rideData = {
@@ -201,7 +177,14 @@ class RideService {
       'end': toGeo(end),
       'route': fallbackRoute.map(toGeo).toList(),
       'active': true,
-      'maxMembers': defaultMaxMembers,
+      // Passenger seats offered by the driver; the driver also counts as
+      // a member, so the member limit is seats + 1.
+      'seats': seats,
+      'maxMembers': seats + 1,
+      // One common pickup point set by the driver.
+      'pickup': toGeo(pickup),
+      'vehicleName': vehicleName.trim(),
+      'vehicleNumber': vehicleNumber.trim().toUpperCase(),
       'createdAt': FieldValue.serverTimestamp(),
     };
 
@@ -216,12 +199,14 @@ class RideService {
 
       debugPrint(
         'RIDE: Firestore save completed in '
-        '${stopwatch.elapsedMilliseconds} ms',
+            '${stopwatch.elapsedMilliseconds} ms',
       );
 
       debugPrint('RIDE: Created successfully: ${doc.id}');
 
-      unawaited(_updateRouteInBackground(doc.id, start, end));
+      unawaited(
+        _updateRouteInBackground(doc.id, start, end),
+      );
 
       return doc.id;
     } catch (e, stackTrace) {
@@ -229,7 +214,7 @@ class RideService {
 
       debugPrint(
         'RIDE: Firestore save FAILED after '
-        '${stopwatch.elapsedMilliseconds} ms',
+            '${stopwatch.elapsedMilliseconds} ms',
       );
 
       debugPrint('RIDE ERROR: $e');
@@ -237,364 +222,6 @@ class RideService {
 
       rethrow;
     }
-  }
-
-  // Create a pickup notification exactly once per pickup version.
-  Future<void> createPickupNotification({
-    required String rideId,
-    required String type,
-    required String recipientId,
-    required String senderId,
-    required String passengerId,
-    required String message,
-    required double distanceMeters,
-    required int pickupVersion,
-  }) async {
-    if (type != 'pickup_nearby' && type != 'pickup_off_route') {
-      throw ArgumentError('Invalid pickup notification type');
-    }
-
-    final rideRef = rides.doc(rideId);
-
-    final notificationId = '${type}_${passengerId}_$pickupVersion';
-
-    final notificationRef = rideRef
-        .collection('notifications')
-        .doc(notificationId);
-
-    await _firestore.runTransaction((transaction) async {
-      final rideSnapshot = await transaction.get(rideRef);
-
-      if (!rideSnapshot.exists) return;
-
-      final rideData = rideSnapshot.data()!;
-
-      final members = List<String>.from(rideData['memberIds'] ?? []);
-
-      if (rideData['active'] != true ||
-          !members.contains(senderId) ||
-          !members.contains(recipientId)) {
-        return;
-      }
-
-      final driverId = rideData['driverId'];
-
-      if (type == 'pickup_nearby') {
-        if (senderId != driverId || recipientId != passengerId) {
-          return;
-        }
-      } else {
-        if (senderId != passengerId || recipientId != driverId) {
-          return;
-        }
-      }
-
-      final existingNotification = await transaction.get(notificationRef);
-
-      if (existingNotification.exists) return;
-
-      transaction.set(notificationRef, {
-        'type': type,
-        'recipientId': recipientId,
-        'senderId': senderId,
-        'passengerId': passengerId,
-        'message': message,
-        'distanceMeters': distanceMeters,
-        'createdAt': FieldValue.serverTimestamp(),
-        'read': false,
-      });
-    });
-  }
-
-  // Deterministic IDs allow Firestore rules to verify approvals.
-  String _approvalDocumentId(String rideId, String uid) {
-    return '${rideId}_$uid';
-  }
-
-  Future<String> _getDisplayName(String uid) async {
-    final profile = await _firestore
-        .collection('publicProfiles')
-        .doc(uid)
-        .get();
-
-    final name = profile.data()?['displayName']?.toString().trim();
-
-    if (name == null || name.isEmpty) {
-      return 'Passenger';
-    }
-
-    return name;
-  }
-
-  // Driver sends an invitation to a registered user.
-  Future<void> sendInvitation({
-    required String rideId,
-    required String driverId,
-    required String driverName,
-    required String recipientId,
-    required String recipientName,
-  }) async {
-    if (rideId.trim().isEmpty ||
-        driverId.trim().isEmpty ||
-        recipientId.trim().isEmpty ||
-        driverId == recipientId) {
-      throw Exception('Invalid invitation details.');
-    }
-
-    final rideRef = rides.doc(rideId);
-
-    final invitationRef = invitations.doc(
-      _approvalDocumentId(rideId, recipientId),
-    );
-
-    await _firestore.runTransaction((transaction) async {
-      final rideSnapshot = await transaction.get(rideRef);
-      final invitationSnapshot = await transaction.get(invitationRef);
-
-      if (!rideSnapshot.exists) {
-        throw Exception('This ride does not exist.');
-      }
-
-      final ride = rideSnapshot.data()!;
-
-      if (ride['driverId'] != driverId) {
-        throw Exception('Only the driver can invite passengers.');
-      }
-
-      if (ride['active'] != true) {
-        throw Exception('This ride has already ended.');
-      }
-
-      final members = List<String>.from(ride['memberIds'] ?? []);
-
-      if (members.contains(recipientId)) {
-        throw Exception('This user is already in the ride.');
-      }
-
-      final maxMembers =
-          (ride['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
-
-      if (members.length >= maxMembers) {
-        throw Exception('Sorry, this ride is full.');
-      }
-
-      if (invitationSnapshot.exists &&
-          invitationSnapshot.data()?['status'] == 'pending') {
-        throw Exception('An invitation is already pending for this user.');
-      }
-
-      transaction.set(invitationRef, {
-        'rideId': rideId,
-        'rideTitle': ride['title'] ?? 'Ride',
-        'driverId': driverId,
-        'driverName': driverName,
-        'recipientId': recipientId,
-        'recipientName': recipientName,
-        'status': 'pending',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-    });
-  }
-
-  // Passenger accepts or declines a driver invitation.
-  Future<void> respondToInvitation({
-    required String rideId,
-    required String uid,
-    required bool accept,
-  }) async {
-    final invitationRef = invitations.doc(_approvalDocumentId(rideId, uid));
-
-    final rideRef = rides.doc(rideId);
-
-    await _firestore.runTransaction((transaction) async {
-      final invitationSnapshot = await transaction.get(invitationRef);
-
-      final rideSnapshot = await transaction.get(rideRef);
-
-      if (!invitationSnapshot.exists) {
-        throw Exception('Invitation not found.');
-      }
-
-      if (!rideSnapshot.exists) {
-        throw Exception('This ride no longer exists.');
-      }
-
-      final invitation = invitationSnapshot.data()!;
-      final ride = rideSnapshot.data()!;
-
-      if (invitation['recipientId'] != uid || invitation['rideId'] != rideId) {
-        throw Exception('This invitation is not for your account.');
-      }
-
-      if (invitation['status'] != 'pending') {
-        throw Exception('This invitation has already been answered.');
-      }
-
-      if (!accept) {
-        transaction.update(invitationRef, {
-          'status': 'declined',
-          'respondedAt': FieldValue.serverTimestamp(),
-        });
-        return;
-      }
-
-      if (ride['active'] != true) {
-        throw Exception('This ride has already ended.');
-      }
-
-      final members = List<String>.from(ride['memberIds'] ?? []);
-
-      final maxMembers =
-          (ride['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
-
-      if (members.contains(uid)) {
-        throw Exception('You are already a member of this ride.');
-      }
-
-      if (members.length >= maxMembers) {
-        throw Exception('Sorry, this ride is full.');
-      }
-
-      transaction.update(invitationRef, {
-        'status': 'accepted',
-        'respondedAt': FieldValue.serverTimestamp(),
-      });
-
-      transaction.update(rideRef, {
-        'memberIds': [...members, uid],
-      });
-    });
-  }
-
-  // Passenger requests to join using a Ride ID or invitation link.
-  Future<void> join(String rideId, String uid) async {
-    if (rideId.trim().isEmpty || uid.trim().isEmpty) {
-      throw Exception('Invalid ride or user.');
-    }
-
-    final rideRef = rides.doc(rideId);
-    final requesterName = await _getDisplayName(uid);
-
-    await _firestore.runTransaction((transaction) async {
-      final rideSnapshot = await transaction.get(rideRef);
-
-      if (!rideSnapshot.exists) {
-        throw Exception('This ride does not exist.');
-      }
-
-      final ride = rideSnapshot.data()!;
-
-      if (ride['active'] != true) {
-        throw Exception('This ride has already ended.');
-      }
-
-      final driverId = ride['driverId'] as String?;
-
-      final members = List<String>.from(ride['memberIds'] ?? []);
-
-      if (driverId == uid || members.contains(uid)) {
-        throw Exception('You are already part of this ride.');
-      }
-
-      final maxMembers =
-          (ride['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
-
-      if (members.length >= maxMembers) {
-        throw Exception('Sorry, this ride is full.');
-      }
-
-      final requestRef = joinRequests.doc(_approvalDocumentId(rideId, uid));
-
-      final requestSnapshot = await transaction.get(requestRef);
-
-      if (requestSnapshot.exists &&
-          requestSnapshot.data()?['status'] == 'pending') {
-        throw Exception('You already have a pending request for this ride.');
-      }
-
-      transaction.set(requestRef, {
-        'rideId': rideId,
-        'rideTitle': ride['title'] ?? 'Ride',
-        'driverId': driverId,
-        'requesterId': uid,
-        'requesterName': requesterName,
-        'status': 'pending',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-    });
-  }
-
-  // Driver approves or rejects a passenger's join request.
-  Future<void> respondToJoinRequest({
-    required String rideId,
-    required String uid,
-    required bool approve,
-  }) async {
-    final requestRef = joinRequests.doc(_approvalDocumentId(rideId, uid));
-
-    final rideRef = rides.doc(rideId);
-
-    await _firestore.runTransaction((transaction) async {
-      final requestSnapshot = await transaction.get(requestRef);
-      final rideSnapshot = await transaction.get(rideRef);
-
-      if (!requestSnapshot.exists) {
-        throw Exception('Join request not found.');
-      }
-
-      if (!rideSnapshot.exists) {
-        throw Exception('This ride no longer exists.');
-      }
-
-      final request = requestSnapshot.data()!;
-      final ride = rideSnapshot.data()!;
-
-      if (request['requesterId'] != uid || request['rideId'] != rideId) {
-        throw Exception('Invalid join request.');
-      }
-
-      if (request['status'] != 'pending') {
-        throw Exception('This request has already been answered.');
-      }
-
-      if (ride['driverId'] != request['driverId']) {
-        throw Exception('Ride driver information does not match.');
-      }
-
-      if (!approve) {
-        transaction.update(requestRef, {
-          'status': 'rejected',
-          'respondedAt': FieldValue.serverTimestamp(),
-        });
-        return;
-      }
-
-      if (ride['active'] != true) {
-        throw Exception('This ride has already ended.');
-      }
-
-      final members = List<String>.from(ride['memberIds'] ?? []);
-
-      final maxMembers =
-          (ride['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
-
-      if (members.contains(uid)) {
-        throw Exception('This user is already in the ride.');
-      }
-
-      if (members.length >= maxMembers) {
-        throw Exception('Sorry, this ride is full.');
-      }
-
-      transaction.update(requestRef, {
-        'status': 'approved',
-        'respondedAt': FieldValue.serverTimestamp(),
-      });
-
-      transaction.update(rideRef, {
-        'memberIds': [...members, uid],
-      });
-    });
   }
 
   // End a ride.
@@ -605,7 +232,223 @@ class RideService {
     });
   }
 
-  String getInviteLink(String rideId) {
-    return '$inviteBase/join/$rideId';
+  // ---------------------------------------------------------------------------
+  // PASSENGER: BROWSE RIDES AND SEND REQUESTS
+  // ---------------------------------------------------------------------------
+
+  String _requestId(String rideId, String uid) => '${rideId}_$uid';
+
+  // All active rides, newest first. Sorted on the client so no
+  // composite index is needed.
+  Stream<List<QueryDocumentSnapshot<Map<String, dynamic>>>> availableRides() {
+    return rides.where('active', isEqualTo: true).snapshots().map((snap) {
+      final docs = snap.docs.toList();
+
+      docs.sort((a, b) {
+        final at =
+            (a.data()['createdAt'] as Timestamp?)?.millisecondsSinceEpoch ?? 0;
+        final bt =
+            (b.data()['createdAt'] as Timestamp?)?.millisecondsSinceEpoch ?? 0;
+        return bt.compareTo(at);
+      });
+
+      return docs;
+    });
+  }
+
+  // The current passenger's requests as {rideId: status}.
+  Stream<Map<String, String>> myRequestStatuses(String uid) {
+    return joinRequests
+        .where('requesterId', isEqualTo: uid)
+        .snapshots()
+        .map((snap) {
+      return {
+        for (final d in snap.docs)
+          (d.data()['rideId'] ?? '').toString():
+          (d.data()['status'] ?? 'pending').toString(),
+      };
+    });
+  }
+
+  // Passenger sends a request to the driver.
+  Future<void> sendRideRequest({
+    required String rideId,
+    required String uid,
+    required String name,
+  }) async {
+    if (rideId.trim().isEmpty || uid.trim().isEmpty) {
+      throw Exception('Invalid ride or user.');
+    }
+
+    final rideSnap = await rides.doc(rideId).get();
+    if (!rideSnap.exists) throw Exception('This ride does not exist.');
+
+    final ride = rideSnap.data()!;
+    if (ride['active'] != true) {
+      throw Exception('This ride has already ended.');
+    }
+
+    final members = List<String>.from(ride['memberIds'] ?? []);
+    final maxMembers =
+        (ride['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
+
+    if (members.contains(uid)) {
+      throw Exception('You are already part of this ride.');
+    }
+    if (members.length >= maxMembers) {
+      throw Exception('Sorry, this ride is full.');
+    }
+
+    final ref = joinRequests.doc(_requestId(rideId, uid));
+    final existing = await ref.get();
+    if (existing.exists && existing.data()?['status'] == 'pending') {
+      throw Exception('You already sent a request for this ride.');
+    }
+
+    // Creates a new request, or re-sends one that was rejected
+    // (or approved earlier and then left / was removed).
+    await ref.set({
+      'rideId': rideId,
+      'rideTitle': (ride['title'] ?? 'Ride').toString(),
+      'driverId': (ride['driverId'] ?? '').toString(),
+      'requesterId': uid,
+      'requesterName': name,
+      'status': 'pending',
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // DRIVER: REVIEW REQUESTS
+  // ---------------------------------------------------------------------------
+
+  // Pending requests for one ride. Includes driverId so the query is
+  // provably allowed by the security rules.
+  Stream<List<JoinRequestModel>> pendingRequests(
+      String rideId,
+      String driverId,
+      ) {
+    return joinRequests
+        .where('rideId', isEqualTo: rideId)
+        .where('driverId', isEqualTo: driverId)
+        .where('status', isEqualTo: 'pending')
+        .snapshots()
+        .map((snap) {
+      final list = snap.docs.map((d) {
+        final m = d.data();
+
+        return JoinRequestModel(
+          id: d.id,
+          userId: (m['requesterId'] ?? '').toString(),
+          userName: (m['requesterName'] ?? '').toString(),
+          userEmail: '',
+          targetType: 'ride',
+          targetId: (m['rideId'] ?? '').toString(),
+          targetName: (m['rideTitle'] ?? '').toString(),
+          ownerId: (m['driverId'] ?? '').toString(),
+          direction: 'request',
+          createdAt: (m['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
+        );
+      }).toList();
+
+      list.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      return list;
+    });
+  }
+
+  // Driver approves: add member and mark request approved, atomically.
+  Future<void> approveRequest(
+      JoinRequestModel request,
+      String rideId,
+      String driverId,
+      ) async {
+    final rideRef = rides.doc(rideId);
+    final requestRef = joinRequests.doc(request.id);
+
+    await _firestore.runTransaction((tx) async {
+      final snap = await tx.get(rideRef);
+      if (!snap.exists) throw Exception('This ride does not exist.');
+
+      final data = snap.data()!;
+      if (data['active'] != true) {
+        throw Exception('This ride has already ended.');
+      }
+
+      final members = List<String>.from(data['memberIds'] ?? []);
+      final maxMembers =
+          (data['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
+
+      if (!members.contains(request.userId)) {
+        if (members.length >= maxMembers) {
+          throw Exception('The ride is full.');
+        }
+
+        tx.update(rideRef, {
+          'memberIds': [...members, request.userId],
+        });
+      }
+
+      tx.update(requestRef, {
+        'status': 'approved',
+        'respondedAt': FieldValue.serverTimestamp(),
+      });
+    });
+  }
+
+  // Driver declines.
+  Future<void> rejectRequest(
+      JoinRequestModel request,
+      String driverId,
+      ) {
+    return joinRequests.doc(request.id).update({
+      'status': 'rejected',
+      'respondedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // PICKUPS & NOTIFICATIONS
+  // ---------------------------------------------------------------------------
+
+  // The driver is this close to the pickup point -> notify passengers.
+  static const double nearbyMeters = 500;
+
+  // 'pickup_nearby' goes from the driver to one passenger.
+  Future<void> sendPickupNearby({
+    required String rideId,
+    required String driverId,
+    required String passengerId,
+    required double meters,
+  }) {
+    return rides.doc(rideId).collection('notifications').add({
+      'type': 'pickup_nearby',
+      'recipientId': passengerId,
+      'senderId': driverId,
+      'passengerId': passengerId,
+      'message':
+      'Your driver is about ${meters.round()} m from the pickup point.',
+      'distanceMeters': meters.round(),
+      'createdAt': FieldValue.serverTimestamp(),
+      'read': false,
+    });
+  }
+
+  // Marks all of the user's unread notifications as read.
+  Future<void> markNotificationsRead(String rideId, String uid) async {
+    final ride = rides.doc(rideId);
+
+    final snap = await ride
+        .collection('notifications')
+        .where('recipientId', isEqualTo: uid)
+        .where('read', isEqualTo: false)
+        .get();
+
+    if (snap.docs.isEmpty) return;
+
+    final batch = _firestore.batch();
+    for (final doc in snap.docs) {
+      batch.update(doc.reference, {'read': true});
+    }
+    await batch.commit();
   }
 }
