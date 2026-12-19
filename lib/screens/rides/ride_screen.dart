@@ -950,7 +950,10 @@ class _RideScreenState extends State<RideScreen> {
             ),
             child: InkWell(
               borderRadius: BorderRadius.circular(16),
-              onTap: () => _focusMember(uid),
+              onTap: () {
+                _focusMember(uid);
+                _showMemberDetails(uid);
+              },
               child: Padding(
                 padding: const EdgeInsets.all(10),
                 child: Column(
@@ -1066,68 +1069,210 @@ class _RideScreenState extends State<RideScreen> {
     );
   }
 
+
+  void _showMemberDetails(String uid) {
+    final isDriver = uid == _data?['driverId'];
+
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return FutureBuilder<
+            DocumentSnapshot<Map<String, dynamic>>>(
+          future: FirebaseFirestore.instance
+              .collection('publicProfiles')
+              .doc(uid)
+              .get()
+              .timeout(const Duration(seconds: 10)),
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const Padding(
+                padding: EdgeInsets.all(30),
+                child: Center(
+                  child: CircularProgressIndicator(),
+                ),
+              );
+            }
+
+            if (snapshot.hasError) {
+              return const Padding(
+                padding: EdgeInsets.all(30),
+                child: Center(
+                  child: Text(
+                    'Could not load profile. Please try again.',
+                  ),
+                ),
+              );
+            }
+
+            final profile = snapshot.data?.data() ?? {};
+
+            final name = profile['displayName']?.toString() ??
+                (uid == _user.uid
+                    ? _user.displayName
+                    : 'Member');
+
+            final username =
+                profile['username']?.toString() ?? '';
+
+            final photo = profile['photoURL']?.toString();
+
+            // Location is independent of profile fetching.
+            final location =
+            uid == _user.uid ? null : _others[uid];
+
+            final geo = location?['point'];
+            final timestamp = location?['updatedAt'];
+
+            final isLive = uid == _user.uid
+                ? _myLocation != null
+                : geo is GeoPoint &&
+                timestamp is Timestamp &&
+                DateTime.now()
+                    .difference(timestamp.toDate())
+                    .inSeconds <
+                    60;
+
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  24, 10, 24, 30),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircleAvatar(
+                    radius: 40,
+                    backgroundImage:
+                    photo != null && photo.isNotEmpty
+                        ? NetworkImage(photo)
+                        : null,
+                    child: photo == null || photo.isEmpty
+                        ? const Icon(
+                      Icons.person,
+                      size: 40,
+                    )
+                        : null,
+                  ),
+
+                  const SizedBox(height: 12),
+
+                  Text(
+                    name,
+                    style: const TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+
+                  if (username.isNotEmpty)
+                    Text('@$username'),
+
+                  const SizedBox(height: 12),
+
+                  _roleChip(isDriver),
+
+                  const SizedBox(height: 16),
+
+                  ListTile(
+                    leading: Icon(
+                      Icons.circle,
+                      size: 13,
+                      color: isLive
+                          ? Colors.green
+                          : Colors.grey,
+                    ),
+                    title: const Text('Location status'),
+                    subtitle: Text(
+                      isLive
+                          ? 'Sharing live location'
+                          : 'Offline / Location unavailable',
+                    ),
+                  ),
+
+                  ListTile(
+                    leading: const Icon(Icons.access_time),
+                    title: const Text('Last location update'),
+                    subtitle: Text(
+                      _timeLabel(timestamp).isEmpty
+                          ? 'No recent location update'
+                          : _timeLabel(timestamp),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+
   Marker _marker(
       LatLng point,
       IconData icon,
       Color color,
-      String label,
-      ) {
+      String label, {
+        VoidCallback? onTap,
+      }) {
     return Marker(
       point: point,
       width: 110,
       height: 70,
-      child: Column(
-        children: [
-          Container(
-            width: 34,
-            height: 34,
-            decoration: BoxDecoration(
-              color: color,
-              shape: BoxShape.circle,
-              border: Border.all(color: Colors.white, width: 2.5),
-              boxShadow: const [
-                BoxShadow(
-                  color: Colors.black26,
-                  blurRadius: 6,
-                  offset: Offset(0, 2),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Column(
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: color,
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white, width: 2.5),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black26,
+                    blurRadius: 6,
+                    offset: Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Icon(icon, color: Colors.white, size: 18),
+            ),
+            const SizedBox(height: 3),
+            Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 7,
+                vertical: 2,
+              ),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(8),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black26,
+                    blurRadius: 4,
+                  ),
+                ],
+              ),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.black,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
                 ),
-              ],
-            ),
-            child: Icon(icon, color: Colors.white, size: 18),
-          ),
-          const SizedBox(height: 3),
-          Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 7,
-              vertical: 2,
-            ),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(8),
-              boxShadow: const [
-                BoxShadow(
-                  color: Colors.black26,
-                  blurRadius: 4,
-                  offset: Offset(0, 1),
-                ),
-              ],
-            ),
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.black,
-                fontSize: 11,
-                fontWeight: FontWeight.bold,
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
-
   Widget _chatBubble(Map<String, dynamic> message) {
     final scheme = Theme.of(context).colorScheme;
     final isMe = message['senderId'] == _user.uid;
@@ -1315,6 +1460,7 @@ class _RideScreenState extends State<RideScreen> {
                 : Icons.person_pin_circle,
             entry.key == driverId ? Colors.deepPurple : Colors.deepOrange,
             entry.value['name']?.toString() ?? 'Member',
+            onTap: () => _showMemberDetails(entry.key),
           ),
       if (_myLocation != null)
         _marker(
@@ -1322,6 +1468,7 @@ class _RideScreenState extends State<RideScreen> {
           Icons.my_location,
           Colors.blue,
           'You',
+          onTap: () => _showMemberDetails(_user.uid),
         ),
     ];
 
