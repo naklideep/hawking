@@ -357,6 +357,8 @@ class RideService {
   }
 
   // Driver approves: add member and mark request approved, atomically.
+
+  // Driver approves: add member and initialize attendance atomically.
   Future<void> approveRequest(
       JoinRequestModel request,
       String rideId,
@@ -364,12 +366,18 @@ class RideService {
       ) async {
     final rideRef = rides.doc(rideId);
     final requestRef = joinRequests.doc(request.id);
+    final attendanceRef =
+    rideRef.collection('attendance').doc(request.userId);
 
     await _firestore.runTransaction((tx) async {
       final snap = await tx.get(rideRef);
-      if (!snap.exists) throw Exception('This ride does not exist.');
+
+      if (!snap.exists) {
+        throw Exception('This ride does not exist.');
+      }
 
       final data = snap.data()!;
+
       if (data['active'] != true) {
         throw Exception('This ride has already ended.');
       }
@@ -383,17 +391,26 @@ class RideService {
           throw Exception('The ride is full.');
         }
 
+        // Add passenger to ride.
         tx.update(rideRef, {
           'memberIds': [...members, request.userId],
         });
+
+        // New passenger starts as PRESENT.
+        tx.set(attendanceRef, {
+          'status': 'present',
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
       }
 
+      // Mark request as approved.
       tx.update(requestRef, {
         'status': 'approved',
         'respondedAt': FieldValue.serverTimestamp(),
       });
     });
   }
+
 
   // Driver declines.
   Future<void> rejectRequest(

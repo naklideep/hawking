@@ -89,6 +89,21 @@ class _RideScreenState extends State<RideScreen> {
     );
   }
 
+  // One live attendance stream per member. Missing records default to Present,
+  // which keeps older rides compatible while new joins are initialized in
+  // RideService.approveRequest().
+  final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
+  _attendanceStreams = {};
+
+  Stream<DocumentSnapshot<Map<String, dynamic>>> _attendanceStream(
+      String uid,
+      ) {
+    return _attendanceStreams.putIfAbsent(
+      uid,
+          () => _ride.collection('attendance').doc(uid).snapshots(),
+    );
+  }
+
   bool get _isDriver => _data?['driverId'] == _user.uid;
 
   List<String> get _memberIds {
@@ -332,6 +347,52 @@ class _RideScreenState extends State<RideScreen> {
       );
     } else if (endPoint != null) {
       _mapController.move(endPoint, 15);
+    }
+  }
+
+  // PASSENGERS CAN UPDATE ONLY THEIR OWN ATTENDANCE.
+  Future<void> _setMyAttendance(String status) async {
+    if (_isDriver || (status != 'present' && status != 'absent')) return;
+
+    try {
+      final attendanceRef =
+      _ride.collection('attendance').doc(_user.uid);
+
+      await FirebaseFirestore.instance.runTransaction((transaction) async {
+        final rideSnapshot = await transaction.get(_ride);
+
+        if (!rideSnapshot.exists) {
+          throw Exception('This ride no longer exists.');
+        }
+
+        final rideData = rideSnapshot.data()!;
+        final memberIds = (rideData['memberIds'] as List? ?? [])
+            .map((id) => id.toString())
+            .toList();
+
+        if (rideData['active'] != true || !memberIds.contains(_user.uid)) {
+          throw Exception('You are not an active member of this ride.');
+        }
+
+        transaction.set(attendanceRef, {
+          'status': status,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      });
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            status == 'absent'
+                ? 'You marked yourself absent.'
+                : 'You marked yourself present.',
+          ),
+        ),
+      );
+    } catch (error) {
+      _show(error.toString().replaceFirst('Exception: ', ''));
     }
   }
 
@@ -894,7 +955,7 @@ class _RideScreenState extends State<RideScreen> {
     );
   }
 
-  // MEMBER CARD
+  // MEMBER CARD: attendance (red/green) is separate from GPS presence.
   Widget _memberCard(
       String uid,
       String driverId,
@@ -908,10 +969,7 @@ class _RideScreenState extends State<RideScreen> {
 
     DateTime? updatedAt;
     final timestamp = location?['updatedAt'];
-
-    if (timestamp is Timestamp) {
-      updatedAt = timestamp.toDate();
-    }
+    if (timestamp is Timestamp) updatedAt = timestamp.toDate();
 
     final isLive = isMe
         ? _myLocation != null
@@ -920,150 +978,191 @@ class _RideScreenState extends State<RideScreen> {
         DateTime.now().difference(updatedAt).inSeconds < 60;
 
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: _profileStream(uid),
-      builder: (context, snapshot) {
-        final scheme = Theme.of(context).colorScheme;
-        final profile = snapshot.data?.data();
+      stream: _attendanceStream(uid),
+      builder: (context, attendanceSnapshot) {
+        final attendanceData = attendanceSnapshot.data?.data();
+        final attendanceStatus = attendanceData?['status']?.toString();
+        final attendanceKnown = !attendanceSnapshot.hasError;
+        final isPresent = attendanceStatus != 'absent';
+        final attendanceColor = !attendanceKnown
+            ? Theme.of(context).colorScheme.outline
+            : isPresent
+            ? Colors.green
+            : Colors.red;
 
-        final name = profile?['displayName']?.toString() ??
-            (isMe ? _user.displayName : 'Member');
+        return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+          stream: _profileStream(uid),
+          builder: (context, snapshot) {
+            final scheme = Theme.of(context).colorScheme;
+            final profile = snapshot.data?.data();
+            final name = profile?['displayName']?.toString() ??
+                (isMe ? _user.displayName : 'Member');
+            final username = profile?['username']?.toString() ?? '';
+            final photoURL = profile?['photoURL']?.toString();
+            final hasPhoto = photoURL != null && photoURL.isNotEmpty;
 
-        final username = profile?['username']?.toString() ?? '';
-
-        final photoURL = profile?['photoURL']?.toString();
-
-        final hasPhoto = photoURL != null && photoURL.isNotEmpty;
-
-        return Container(
-          width: 200,
-          margin: const EdgeInsets.only(right: 10),
-          child: Material(
-            color: isMe
-                ? scheme.primaryContainer.withValues(alpha: 0.55)
-                : scheme.surface,
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-              side: BorderSide(
-                color: isMe ? scheme.primary : scheme.outlineVariant,
-              ),
-            ),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(16),
-              onTap: () {
-                _focusMember(uid);
-                _showMemberDetails(uid);
-              },
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+            return Container(
+              width: 200,
+              margin: const EdgeInsets.only(right: 10),
+              child: Material(
+                color: isMe
+                    ? scheme.primaryContainer.withValues(alpha: 0.55)
+                    : scheme.surface,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: BorderSide(color: attendanceColor, width: 1.8),
+                ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    _focusMember(uid);
+                    _showMemberDetails(uid);
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Stack(
-                          clipBehavior: Clip.none,
+                        Row(
                           children: [
-                            CircleAvatar(
-                              radius: 21,
-                              backgroundImage:
-                              hasPhoto ? NetworkImage(photoURL) : null,
-                              child: hasPhoto
-                                  ? null
-                                  : const Icon(Icons.person),
-                            ),
-                            Positioned(
-                              right: -1,
-                              bottom: -1,
-                              child: Container(
-                                width: 13,
-                                height: 13,
-                                decoration: BoxDecoration(
-                                  color: isLive ? Colors.green : Colors.grey,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: scheme.surface,
-                                    width: 2,
+                            Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(2),
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: attendanceColor,
+                                      width: 2.5,
+                                    ),
+                                  ),
+                                  child: CircleAvatar(
+                                    radius: 18,
+                                    backgroundImage:
+                                    hasPhoto ? NetworkImage(photoURL!) : null,
+                                    child: hasPhoto
+                                        ? null
+                                        : const Icon(Icons.person),
                                   ),
                                 ),
+                                Positioned(
+                                  right: -1,
+                                  bottom: -1,
+                                  child: Container(
+                                    width: 12,
+                                    height: 12,
+                                    decoration: BoxDecoration(
+                                      color: isLive ? Colors.green : Colors.grey,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: scheme.surface,
+                                        width: 2,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    isMe ? '$name (You)' : name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                  if (username.isNotEmpty)
+                                    Text(
+                                      '@$username',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (_isDriver && !isDriver && active)
+                              SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: IconButton(
+                                  padding: EdgeInsets.zero,
+                                  tooltip: 'Remove passenger',
+                                  onPressed: () => _removeMember(uid, name),
+                                  icon: Icon(
+                                    Icons.person_remove_alt_1,
+                                    size: 18,
+                                    color: scheme.error,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const Spacer(),
+                        Row(
+                          children: [
+                            _roleChip(isDriver),
+                            const Spacer(),
+                            Icon(
+                              !attendanceKnown
+                                  ? Icons.help_outline
+                                  : isPresent
+                                  ? Icons.check_circle
+                                  : Icons.cancel,
+                              color: attendanceColor,
+                              size: 14,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              !attendanceKnown
+                                  ? 'Unknown'
+                                  : isPresent
+                                  ? 'Present'
+                                  : 'Absent',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: attendanceColor,
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                isMe ? '$name (You)' : name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 14,
-                                ),
-                              ),
-                              if (username.isNotEmpty)
-                                Text(
-                                  '@$username',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        if (_isDriver && !isDriver && active)
-                          SizedBox(
-                            width: 30,
-                            height: 30,
-                            child: IconButton(
-                              padding: EdgeInsets.zero,
-                              tooltip: 'Remove passenger',
-                              onPressed: () => _removeMember(uid, name),
-                              icon: Icon(
-                                Icons.person_remove_alt_1,
-                                size: 19,
-                                color: scheme.error,
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.circle,
+                              size: 8,
+                              color: isLive ? Colors.green : Colors.grey,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              isLive ? 'Live location' : 'Offline',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: scheme.onSurfaceVariant,
                               ),
                             ),
-                          ),
-                      ],
-                    ),
-                    const Spacer(),
-                    Row(
-                      children: [
-                        _roleChip(isDriver),
-                        const Spacer(),
-                        Text(
-                          isLive ? 'Live' : 'Offline',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: isLive
-                                ? Colors.green.shade700
-                                : scheme.onSurfaceVariant,
-                          ),
+                          ],
                         ),
-                        if (!isMe) ...[
-                          const SizedBox(width: 4),
-                          Icon(
-                            Icons.my_location,
-                            size: 14,
-                            color: isLive ? scheme.primary : scheme.outline,
-                          ),
-                        ],
                       ],
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -1072,14 +1171,14 @@ class _RideScreenState extends State<RideScreen> {
 
   void _showMemberDetails(String uid) {
     final isDriver = uid == _data?['driverId'];
+    final isMe = uid == _user.uid;
 
     showModalBottomSheet(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
       builder: (sheetContext) {
-        return FutureBuilder<
-            DocumentSnapshot<Map<String, dynamic>>>(
+        return FutureBuilder<DocumentSnapshot<Map<String, dynamic>>>(
           future: FirebaseFirestore.instance
               .collection('publicProfiles')
               .doc(uid)
@@ -1089,9 +1188,7 @@ class _RideScreenState extends State<RideScreen> {
             if (snapshot.connectionState == ConnectionState.waiting) {
               return const Padding(
                 padding: EdgeInsets.all(30),
-                child: Center(
-                  child: CircularProgressIndicator(),
-                ),
+                child: Center(child: CircularProgressIndicator()),
               );
             }
 
@@ -1099,33 +1196,21 @@ class _RideScreenState extends State<RideScreen> {
               return const Padding(
                 padding: EdgeInsets.all(30),
                 child: Center(
-                  child: Text(
-                    'Could not load profile. Please try again.',
-                  ),
+                  child: Text('Could not load profile. Please try again.'),
                 ),
               );
             }
 
             final profile = snapshot.data?.data() ?? {};
-
             final name = profile['displayName']?.toString() ??
-                (uid == _user.uid
-                    ? _user.displayName
-                    : 'Member');
-
-            final username =
-                profile['username']?.toString() ?? '';
-
+                (isMe ? _user.displayName : 'Member');
+            final username = profile['username']?.toString() ?? '';
             final photo = profile['photoURL']?.toString();
 
-            // Location is independent of profile fetching.
-            final location =
-            uid == _user.uid ? null : _others[uid];
-
+            final location = isMe ? null : _others[uid];
             final geo = location?['point'];
             final timestamp = location?['updatedAt'];
-
-            final isLive = uid == _user.uid
+            final isLive = isMe
                 ? _myLocation != null
                 : geo is GeoPoint &&
                 timestamp is Timestamp &&
@@ -1134,28 +1219,24 @@ class _RideScreenState extends State<RideScreen> {
                     .inSeconds <
                     60;
 
+            final active = _data?['active'] == true;
+            final isCurrentMember = _memberIds.contains(_user.uid);
+
             return Padding(
-              padding: const EdgeInsets.fromLTRB(
-                  24, 10, 24, 30),
+              padding: const EdgeInsets.fromLTRB(24, 10, 24, 30),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   CircleAvatar(
                     radius: 40,
-                    backgroundImage:
-                    photo != null && photo.isNotEmpty
+                    backgroundImage: photo != null && photo.isNotEmpty
                         ? NetworkImage(photo)
                         : null,
                     child: photo == null || photo.isEmpty
-                        ? const Icon(
-                      Icons.person,
-                      size: 40,
-                    )
+                        ? const Icon(Icons.person, size: 40)
                         : null,
                   ),
-
                   const SizedBox(height: 12),
-
                   Text(
                     name,
                     style: const TextStyle(
@@ -1163,23 +1244,93 @@ class _RideScreenState extends State<RideScreen> {
                       fontWeight: FontWeight.bold,
                     ),
                   ),
-
-                  if (username.isNotEmpty)
-                    Text('@$username'),
-
+                  if (username.isNotEmpty) Text('@$username'),
+                  const SizedBox(height: 12),
+                  _roleChip(isDriver),
                   const SizedBox(height: 12),
 
-                  _roleChip(isDriver),
+                  // Attendance is live for everyone viewing this profile.
+                  StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                    stream: _attendanceStream(uid),
+                    builder: (context, attendanceSnapshot) {
+                      final status = attendanceSnapshot.data
+                          ?.data()?['status']
+                          ?.toString();
+                      final known = !attendanceSnapshot.hasError;
+                      final isPresent = status != 'absent';
+                      final attendanceColor = !known
+                          ? Theme.of(context).colorScheme.outline
+                          : isPresent
+                          ? Colors.green
+                          : Colors.red;
 
-                  const SizedBox(height: 16),
+                      return Column(
+                        children: [
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              !known
+                                  ? Icons.help_outline
+                                  : isPresent
+                                  ? Icons.check_circle
+                                  : Icons.cancel,
+                              color: attendanceColor,
+                            ),
+                            title: const Text('Attendance'),
+                            subtitle: Text(
+                              !known
+                                  ? 'Unable to load attendance'
+                                  : isPresent
+                                  ? 'Present'
+                                  : 'Absent',
+                              style: TextStyle(
+                                color: attendanceColor,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (isMe &&
+                              !isDriver &&
+                              active &&
+                              isCurrentMember)
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: isPresent
+                                      ? Colors.red
+                                      : Colors.green,
+                                  foregroundColor: Colors.white,
+                                ),
+                                onPressed: !known
+                                    ? null
+                                    : () => _setMyAttendance(
+                                  isPresent ? 'absent' : 'present',
+                                ),
+                                icon: Icon(
+                                  isPresent
+                                      ? Icons.event_busy
+                                      : Icons.event_available,
+                                ),
+                                label: Text(
+                                  isPresent
+                                      ? 'Mark Myself Absent'
+                                      : 'Mark Myself Present',
+                                ),
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
 
+                  const SizedBox(height: 8),
                   ListTile(
+                    contentPadding: EdgeInsets.zero,
                     leading: Icon(
                       Icons.circle,
                       size: 13,
-                      color: isLive
-                          ? Colors.green
-                          : Colors.grey,
+                      color: isLive ? Colors.green : Colors.grey,
                     ),
                     title: const Text('Location status'),
                     subtitle: Text(
@@ -1188,8 +1339,8 @@ class _RideScreenState extends State<RideScreen> {
                           : 'Offline / Location unavailable',
                     ),
                   ),
-
                   ListTile(
+                    contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.access_time),
                     title: const Text('Last location update'),
                     subtitle: Text(
