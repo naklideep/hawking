@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui';
+import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
@@ -12,13 +14,90 @@ import 'package:provider/provider.dart';
 
 import '../../providers/auth_provider.dart';
 import '../../services/ride_service.dart';
-import 'ride_details_sheet.dart'; // adjust path if you place it elsewhere
+import 'ride_details_sheet.dart';
 
-// The three locations a driver sets for a ride.
+// ---------------------------------------------------------------------------
+// SAVE ROUTE DIALOG
+// ---------------------------------------------------------------------------
+
+class SaveRouteDialog extends StatefulWidget {
+  const SaveRouteDialog({
+    super.key,
+    required this.initialName,
+    required this.isEditing,
+  });
+
+  final String initialName;
+  final bool isEditing;
+
+  @override
+  State<SaveRouteDialog> createState() => _SaveRouteDialogState();
+}
+
+class _SaveRouteDialogState extends State<SaveRouteDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(
+        widget.isEditing ? 'Update saved route' : 'Save route',
+      ),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        maxLength: 60,
+        textCapitalization: TextCapitalization.sentences,
+        decoration: const InputDecoration(
+          labelText: 'Route name',
+          hintText: 'e.g. Surat to Bardoli',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            Navigator.pop(context, _controller.text.trim());
+          },
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ENUM
+// ---------------------------------------------------------------------------
+
 enum _RideField { start, destination, pickup }
 
+// ---------------------------------------------------------------------------
+// CREATE RIDE SCREEN
+// ---------------------------------------------------------------------------
+
 class CreateRideScreen extends StatefulWidget {
-  const CreateRideScreen({super.key});
+  const CreateRideScreen({
+    super.key,
+    this.initialData,
+  });
+
+  final Map<String, dynamic>? initialData;
 
   @override
   State<CreateRideScreen> createState() => _CreateRideScreenState();
@@ -40,7 +119,6 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   LatLng? _end;
   LatLng? _pickup;
 
-  // Field the driver chose to (re)set. null = fill the next empty field.
   _RideField? _target;
 
   List<LatLng> _routePoints = [];
@@ -53,9 +131,100 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
   Timer? _routeDebounce;
 
-  // --------------------------------------------------
+  String? _savedRouteId;
+  bool _editingSavedRoute = false;
+
+  // -------------------------------------------------------------------------
+  // INITIAL DATA
+  // -------------------------------------------------------------------------
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitialData();
+  }
+
+  LatLng? _parseLocation(dynamic value) {
+    if (value is GeoPoint) {
+      return LatLng(value.latitude, value.longitude);
+    }
+
+    if (value is LatLng) {
+      return value;
+    }
+
+    if (value is Map) {
+      final lat = value['latitude'] ?? value['lat'];
+      final lng = value['longitude'] ?? value['lng'];
+
+      if (lat is num && lng is num) {
+        return LatLng(lat.toDouble(), lng.toDouble());
+      }
+    }
+
+    return null;
+  }
+
+  void _loadInitialData() {
+    final data = widget.initialData;
+    if (data == null) return;
+
+    _savedRouteId = data['savedRouteId']?.toString();
+    _editingSavedRoute = data['mode'] == 'edit';
+
+    _start = _parseLocation(data['start']);
+    _end = _parseLocation(data['end']);
+    _pickup = _parseLocation(data['pickup']);
+
+    _startController.text =
+        data['startName']?.toString() ?? _coordinateText(_start);
+
+    _destinationController.text =
+        data['endName']?.toString() ?? _coordinateText(_end);
+
+    _pickupController.text =
+        data['pickupName']?.toString() ?? _coordinateText(_pickup);
+
+    _titleController.text =
+        data['name']?.toString() ??
+            data['title']?.toString() ??
+            '';
+
+    if (_start != null && _end != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+
+        _updateRoutePreview();
+
+        final points = <LatLng>[_start!, _end!];
+
+        if (_pickup != null) {
+          points.add(_pickup!);
+        }
+
+        _fitMapToPoints(points);
+      });
+    }
+  }
+
+  void _fitMapToPoints(List<LatLng> points) {
+    if (points.isEmpty || !mounted) return;
+
+    try {
+      _mapController.fitCamera(
+        CameraFit.bounds(
+          bounds: LatLngBounds.fromPoints(points),
+          padding: const EdgeInsets.all(70),
+        ),
+      );
+    } catch (e) {
+      debugPrint('Map camera error: $e');
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // FIELD HELPERS
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   LatLng? _pointOf(_RideField field) {
     switch (field) {
@@ -123,7 +292,6 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     }
   }
 
-  // Call inside setState.
   void _setPoint(_RideField field, LatLng point, String text) {
     switch (field) {
       case _RideField.start:
@@ -140,7 +308,6 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     _controllerOf(field).text = text;
   }
 
-  // Which field the next map tap / current-location press fills.
   _RideField? _tapTarget() {
     if (_target != null) return _target;
     if (_start == null) return _RideField.start;
@@ -149,7 +316,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     return null;
   }
 
-  bool get _allSelected => _start != null && _end != null && _pickup != null;
+  bool get _allSelected =>
+      _start != null && _end != null && _pickup != null;
 
   String _coordinateText(LatLng? point) {
     if (point == null) return 'Not selected';
@@ -165,12 +333,13 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     _startController.dispose();
     _destinationController.dispose();
     _pickupController.dispose();
+    _mapController.dispose();
     super.dispose();
   }
 
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
   // MAP SELECTION
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   void _onMapTap(TapPosition tapPosition, LatLng point) {
     if (_saving) return;
@@ -187,7 +356,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       _target = null;
     });
 
-    if (field != _RideField.pickup) _updateRoutePreview();
+    if (field != _RideField.pickup) {
+      _updateRoutePreview();
+    }
   }
 
   void _clearLocation(_RideField field) {
@@ -207,13 +378,16 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       _controllerOf(field).clear();
       _target = field;
 
-      if (field != _RideField.pickup) _routePoints.clear();
+      if (field != _RideField.pickup) {
+        _routePoints = [];
+        _routeDebounce?.cancel();
+      }
     });
   }
 
-  // --------------------------------------------------
-  // PLACE SEARCH - OPENSTREETMAP NOMINATIM
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
+  // PLACE SEARCH - NOMINATIM
+  // -------------------------------------------------------------------------
 
   Future<void> _searchPlace(String query, _RideField field) async {
     if (query.trim().length < 3) {
@@ -259,9 +433,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       }
 
       await _showSearchResults(results, field);
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
-
       _showMessage('Could not search locations. Please try again.');
     } finally {
       if (mounted) {
@@ -330,9 +503,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                     shrinkWrap: true,
                     padding: const EdgeInsets.all(16),
                     itemCount: results.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    separatorBuilder: (_, __) =>
+                    const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final item = results[index];
+
                       final name = item['display_name']?.toString() ??
                           'Unknown location';
 
@@ -398,12 +573,14 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
     _moveToSelection(point);
 
-    if (field != _RideField.pickup) _updateRoutePreview();
+    if (field != _RideField.pickup) {
+      _updateRoutePreview();
+    }
   }
 
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
   // CURRENT LOCATION
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   Future<void> _useCurrentLocation() async {
     if (_gettingLocation || _saving) return;
@@ -411,13 +588,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     setState(() => _gettingLocation = true);
 
     try {
-      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      final serviceEnabled =
+      await Geolocator.isLocationServiceEnabled();
 
       if (!serviceEnabled) {
         throw Exception('Please enable location services.');
       }
 
-      LocationPermission permission = await Geolocator.checkPermission();
+      LocationPermission permission =
+      await Geolocator.checkPermission();
 
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -437,8 +616,6 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         position.longitude,
       );
 
-      // Fills the field being edited, or the next empty one
-      // (the start point when everything is already set).
       final field = _tapTarget() ?? _RideField.start;
 
       setState(() {
@@ -448,7 +625,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
       _moveToSelection(point);
 
-      if (field != _RideField.pickup) _updateRoutePreview();
+      if (field != _RideField.pickup) {
+        _updateRoutePreview();
+      }
     } catch (e) {
       if (mounted) {
         _showMessage(
@@ -463,18 +642,24 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   }
 
   void _moveToSelection(LatLng point) {
-    _mapController.move(point, 14);
+    try {
+      _mapController.move(point, 14);
+    } catch (e) {
+      debugPrint('Map movement error: $e');
+    }
   }
 
-  // --------------------------------------------------
-  // OSRM ROUTE PREVIEW (start -> destination)
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
+  // OSRM ROUTE PREVIEW
+  // -------------------------------------------------------------------------
 
   void _updateRoutePreview() {
     _routeDebounce?.cancel();
 
     if (_start == null || _end == null) {
-      setState(() => _routePoints = []);
+      if (_routePoints.isNotEmpty) {
+        setState(() => _routePoints = []);
+      }
       return;
     }
 
@@ -491,54 +676,145 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     if (start == null || end == null) return;
 
     try {
-      final uri = Uri.parse(
-        'https://router.project-osrm.org/route/v1/driving/'
-            '${start.longitude},${start.latitude};'
-            '${end.longitude},${end.latitude}'
-            '?overview=full&geometries=geojson',
-      );
-
-      final response = await http.get(uri);
-
-      if (response.statusCode != 200) return;
-
-      final data = jsonDecode(response.body);
-      final routes = data['routes'] as List<dynamic>;
-
-      if (routes.isEmpty) return;
-
-      final coordinates =
-      routes.first['geometry']['coordinates'] as List<dynamic>;
-
-      final points = coordinates.map((coordinate) {
-        return LatLng(
-          (coordinate[1] as num).toDouble(),
-          (coordinate[0] as num).toDouble(),
-        );
-      }).toList();
+      // fetchRoute returns null when the route could not be calculated.
+      final points = await _rideService.fetchRoute(start, end);
 
       if (!mounted || _start != start || _end != end) return;
 
+      if (points == null || points.isEmpty) {
+        setState(() => _routePoints = []);
+        return;
+      }
+
       setState(() => _routePoints = points);
 
-      if (points.isNotEmpty) {
-        final bounds = LatLngBounds.fromPoints(points);
-
-        _mapController.fitCamera(
-          CameraFit.bounds(
-            bounds: bounds,
-            padding: const EdgeInsets.fromLTRB(45, 170, 45, 360),
-          ),
-        );
-      }
+      _fitMapToPoints(points);
     } catch (e) {
       debugPrint('Route preview error: $e');
     }
   }
 
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
+  // SAVE / UPDATE SAVED ROUTE
+  // -------------------------------------------------------------------------
+
+  Future<void> _saveCurrentRoute() async {
+    if (!_allSelected) {
+      _showMessage('Please select all three locations first.');
+      return;
+    }
+
+    if (_start == _end) {
+      _showMessage('Start and destination cannot be the same.');
+      return;
+    }
+
+    final user = context.read<AuthProvider>().userModel;
+
+    if (user == null) {
+      _showMessage('Please log in first.');
+      return;
+    }
+
+    if (_editingSavedRoute && _savedRouteId == null) {
+      _showMessage('Saved route ID is missing. Reopen the route.');
+      return;
+    }
+
+    // Dialog owns its controller and disposes it with its own State.
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return SaveRouteDialog(
+          initialName: _titleController.text.trim().isEmpty
+              ? 'My saved route'
+              : _titleController.text.trim(),
+          isEditing: _editingSavedRoute,
+        );
+      },
+    );
+
+    if (!mounted || name == null) return;
+
+    if (name.trim().isEmpty) {
+      _showMessage('Please enter a route name.');
+      return;
+    }
+
+    setState(() => _saving = true);
+
+    // Remember this BEFORE saving: a first save flips _editingSavedRoute to
+    // true, which would otherwise show the wrong success message.
+    final wasUpdate = _editingSavedRoute;
+
+    try {
+      final start = _start!;
+      final end = _end!;
+      final pickup = _pickup!;
+
+      var route = List<LatLng>.from(_routePoints);
+
+      if (route.isEmpty) {
+        route = await _rideService.fetchRoute(start, end) ?? <LatLng>[];
+      }
+
+      if (route.isEmpty) {
+        route = [start, end];
+      }
+
+      if (wasUpdate) {
+        await _rideService.updateSavedRoute(
+          uid: user.uid,
+          routeId: _savedRouteId!,
+          name: name.trim(),
+          start: start,
+          end: end,
+          pickup: pickup,
+          route: route,
+        );
+      } else {
+        final routeId = await _rideService.saveRoute(
+          uid: user.uid,
+          name: name.trim(),
+          start: start,
+          end: end,
+          pickup: pickup,
+          route: route,
+        );
+
+        _savedRouteId = routeId;
+        _editingSavedRoute = true;
+      }
+
+      if (!mounted) return;
+
+      setState(() {
+        _titleController.text = name.trim();
+        _routePoints = route;
+      });
+
+      _showMessage(
+        wasUpdate
+            ? 'Saved route updated successfully.'
+            : 'Route saved successfully.',
+      );
+    } catch (e) {
+      if (!mounted) return;
+
+      _showMessage(
+        'Could not save route: $e',
+        long: true,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // CREATE RIDE
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   Future<void> _createRide() async {
     if (!_allSelected) {
@@ -560,8 +836,6 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       return;
     }
 
-    // Ask for vehicle details and seats BEFORE the saving spinner, so
-    // backing out of the sheet never leaves the button stuck.
     final details = await collectRideDetails(
       context,
       pickup: _pickup!,
@@ -604,7 +878,13 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // MESSAGES
+  // -------------------------------------------------------------------------
+
   void _showMessage(String message, {bool long = false}) {
+    if (!mounted) return;
+
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
@@ -618,9 +898,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     );
   }
 
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
   // MAP MARKERS
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   Marker _buildMarker(_RideField field) {
     final color = _colorOf(field);
@@ -667,9 +947,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     );
   }
 
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
   // GLASS UI COMPONENTS
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   Widget _glassPanel({
     required Widget child,
@@ -706,7 +986,6 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     final selected = _pointOf(field) != null;
     final color = _colorOf(field);
     final isTarget = _target == field;
-
     final isLoading = _searching && _searchingField == field;
 
     return Row(
@@ -717,7 +996,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
           decoration: BoxDecoration(
             color: color.withValues(alpha: isTarget ? 0.25 : 0.10),
             borderRadius: BorderRadius.circular(12),
-            border: isTarget ? Border.all(color: color, width: 1.5) : null,
+            border: isTarget
+                ? Border.all(color: color, width: 1.5)
+                : null,
           ),
           child: Icon(_iconOf(field), color: color, size: 20),
         ),
@@ -766,8 +1047,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         else
           IconButton(
             visualDensity: VisualDensity.compact,
-            onPressed:
-            _saving ? null : () => _searchPlace(controller.text, field),
+            onPressed: _saving
+                ? null
+                : () => _searchPlace(controller.text, field),
             icon: const Icon(
               Icons.search_rounded,
               color: Color(0xFF5577D9),
@@ -779,27 +1061,27 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   }
 
   Widget _connector() {
-    return Padding(
-      padding: const EdgeInsets.only(left: 18),
+    return const Padding(
+      padding: EdgeInsets.only(left: 18),
       child: Row(
         children: [
-          Container(
+          SizedBox(
             width: 1.5,
             height: 14,
-            color: const Color(0xFFD9DEEA),
           ),
         ],
       ),
     );
   }
 
-  // Text that tells the driver what the next map tap will set.
   String _statusText() {
     final field = _tapTarget();
 
     if (field == null) return 'All locations selected';
 
-    if (_target != null) return 'Tap the map to set the ${_nameOf(field)}';
+    if (_target != null) {
+      return 'Tap the map to set the ${_nameOf(field)}';
+    }
 
     switch (field) {
       case _RideField.start:
@@ -877,10 +1159,14 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                     _end = null;
                     _pickup = null;
                     _target = null;
-                    _routePoints.clear();
+                    _routePoints = [];
+                    _routeDebounce?.cancel();
                     _startController.clear();
                     _destinationController.clear();
                     _pickupController.clear();
+                    _titleController.clear();
+                    _savedRouteId = null;
+                    _editingSavedRoute = false;
                   });
                 },
                 child: const Text(
@@ -917,6 +1203,43 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             ),
           ),
           const SizedBox(height: 12),
+
+          // SAVE / UPDATE ROUTE BUTTON
+          SizedBox(
+            width: double.infinity,
+            height: 46,
+            child: OutlinedButton.icon(
+              onPressed: !_allSelected || _saving
+                  ? null
+                  : _saveCurrentRoute,
+              icon: Icon(
+                _editingSavedRoute
+                    ? Icons.bookmark_added_rounded
+                    : Icons.bookmark_add_outlined,
+              ),
+              label: Text(
+                _editingSavedRoute
+                    ? 'Update Saved Route'
+                    : 'Save Route',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFF526FD1),
+                side: const BorderSide(
+                  color: Color(0xFF526FD1),
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(15),
+                ),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 10),
+
+          // CREATE RIDE BUTTON
           SizedBox(
             width: double.infinity,
             height: 52,
@@ -942,7 +1265,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
               )
                   : const Icon(Icons.add_road_rounded),
               label: Text(
-                _saving ? 'Creating ride...' : 'Create Ride',
+                _saving ? 'Please wait...' : 'Create Ride',
                 style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w800,
@@ -979,9 +1302,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     );
   }
 
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
   // MAIN SCREEN
-  // --------------------------------------------------
+  // -------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -992,7 +1315,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         leading: IconButton(
-          onPressed: _saving ? null : () => context.pop(),
+          onPressed: _saving
+              ? null
+              : () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              Navigator.of(context).maybePop();
+            }
+          },
           icon: const Icon(Icons.arrow_back_rounded),
         ),
         title: const Text(
@@ -1005,160 +1336,175 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         ),
         centerTitle: false,
       ),
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: FlutterMap(
-              mapController: _mapController,
-              options: MapOptions(
-                initialCenter: _defaultCenter,
-                initialZoom: 12,
-                onTap: _onMapTap,
-              ),
-              children: [
-                TileLayer(
-                  urlTemplate:
-                  'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                  userAgentPackageName: 'com.pubsub.pubsub_chat',
-                ),
-                if (_routePoints.isNotEmpty)
-                  PolylineLayer(
-                    polylines: [
-                      Polyline(
-                        points: _routePoints,
-                        strokeWidth: 5,
-                        color: const Color(0xFF526FD1),
-                        borderStrokeWidth: 2,
-                        borderColor: Colors.white,
-                      ),
-                    ],
+      body: LayoutBuilder(
+        builder: (context, box) {
+          // The panel can never be taller than the screen (keyboard open,
+          // landscape, small phones). Beyond this it scrolls instead of
+          // overflowing.
+          final panelMaxHeight = math.max(160.0, box.maxHeight - 24);
+
+          return Stack(
+            children: [
+              Positioned.fill(
+                child: FlutterMap(
+                  mapController: _mapController,
+                  options: MapOptions(
+                    initialCenter: _defaultCenter,
+                    initialZoom: 12,
+                    onTap: _onMapTap,
                   ),
-                MarkerLayer(
-                  markers: [
-                    for (final field in _RideField.values)
-                      if (_pointOf(field) != null) _buildMarker(field),
-                  ],
-                ),
-                const SimpleAttributionWidget(
-                  source: Text('OpenStreetMap contributors'),
-                ),
-              ],
-            ),
-          ),
-
-          // Map controls
-          Positioned(
-            top: 16,
-            right: 16,
-            child: Column(
-              children: [
-                _mapControl(
-                  icon: Icons.my_location_rounded,
-                  onTap: _useCurrentLocation,
-                ),
-                const SizedBox(height: 9),
-                _mapControl(
-                  icon: Icons.add_rounded,
-                  onTap: () {
-                    final zoom = _mapController.camera.zoom;
-                    _mapController.move(
-                      _mapController.camera.center,
-                      zoom + 1,
-                    );
-                  },
-                ),
-                const SizedBox(height: 9),
-                _mapControl(
-                  icon: Icons.remove_rounded,
-                  onTap: () {
-                    final zoom = _mapController.camera.zoom;
-                    _mapController.move(
-                      _mapController.camera.center,
-                      zoom - 1,
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-
-          // Map selection hint
-          if (!_allSelected || _target != null)
-            Positioned(
-              top: 16,
-              left: 16,
-              right: 75,
-              child: _glassPanel(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
-                ),
-                child: Row(
                   children: [
-                    const Icon(
-                      Icons.touch_app_rounded,
-                      color: Color(0xFF526FD1),
-                      size: 20,
+                    TileLayer(
+                      urlTemplate:
+                      'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      userAgentPackageName: 'com.pubsub.pubsub_chat',
                     ),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        'Search or tap the map: ${_statusText()}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF52607A),
-                        ),
+                    if (_routePoints.isNotEmpty)
+                      PolylineLayer(
+                        polylines: [
+                          Polyline(
+                            points: _routePoints,
+                            strokeWidth: 5,
+                            color: const Color(0xFF526FD1),
+                            borderStrokeWidth: 2,
+                            borderColor: Colors.white,
+                          ),
+                        ],
                       ),
+                    MarkerLayer(
+                      markers: [
+                        for (final field in _RideField.values)
+                          if (_pointOf(field) != null) _buildMarker(field),
+                      ],
+                    ),
+                    const SimpleAttributionWidget(
+                      source: Text('OpenStreetMap contributors'),
                     ),
                   ],
                 ),
               ),
-            ),
 
-          // Bottom glass panel
-          Positioned(
-            left: 12,
-            right: 12,
-            bottom: 12,
-            child: _locationPanel(),
-          ),
+              // MAP CONTROLS
+              Positioned(
+                top: 16,
+                right: 16,
+                child: Column(
+                  children: [
+                    _mapControl(
+                      icon: Icons.my_location_rounded,
+                      onTap: _useCurrentLocation,
+                    ),
+                    const SizedBox(height: 9),
+                    _mapControl(
+                      icon: Icons.add_rounded,
+                      onTap: () {
+                        final zoom = _mapController.camera.zoom;
+                        _mapController.move(
+                          _mapController.camera.center,
+                          zoom + 1,
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 9),
+                    _mapControl(
+                      icon: Icons.remove_rounded,
+                      onTap: () {
+                        final zoom = _mapController.camera.zoom;
+                        _mapController.move(
+                          _mapController.camera.center,
+                          zoom - 1,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
 
-          if (_gettingLocation)
-            Positioned(
-              top: 75,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: _glassPanel(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
+              // MAP SELECTION HINT
+              if (!_allSelected || _target != null)
+                Positioned(
+                  top: 16,
+                  left: 16,
+                  right: 75,
+                  child: _glassPanel(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.touch_app_rounded,
+                          color: Color(0xFF526FD1),
+                          size: 20,
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(
+                            'Search or tap the map: ${_statusText()}',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF52607A),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                        ),
-                      ),
-                      SizedBox(width: 10),
-                      Text(
-                        'Finding your location...',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
+                ),
+
+              // BOTTOM PANEL
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: 12,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: panelMaxHeight),
+                  child: SingleChildScrollView(
+                    child: _locationPanel(),
                   ),
                 ),
               ),
-            ),
-        ],
+
+              // CURRENT LOCATION LOADING
+              if (_gettingLocation)
+                Positioned(
+                  top: 75,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: _glassPanel(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                            ),
+                          ),
+                          SizedBox(width: 10),
+                          Text(
+                            'Finding your location...',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
       ),
     );
   }

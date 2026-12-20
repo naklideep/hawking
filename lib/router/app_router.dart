@@ -19,6 +19,7 @@ import '../screens/groups/create_group_screen.dart';
 import '../screens/groups/group_chat_screen.dart';
 
 import '../screens/chat/private_chat_screen.dart';
+import '../screens/rides/saved_routes_screen.dart';
 
 // Ride screens
 import '../screens/rides/rides_screen.dart';
@@ -65,6 +66,10 @@ class AppRouter {
         GoRoute(
           path: '/register',
           builder: (context, state) => const RegisterScreen(),
+        ),
+        GoRoute(
+          path: '/saved-routes',
+          builder: (context, state) => const SavedRoutesScreen(),
         ),
         GoRoute(
           path: '/forgot-password',
@@ -133,13 +138,20 @@ class AppRouter {
         ),
         GoRoute(
           path: '/create-ride',
-          builder: (context, state) => const CreateRideScreen(),
+          builder: (context, state) {
+            final extra = state.extra;
+
+            return CreateRideScreen(
+              initialData: extra is Map<String, dynamic> ? extra : null,
+            );
+          },
         ),
         GoRoute(
           path: '/ride/:id',
           builder: (context, state) {
             final id = state.pathParameters['id']!;
             return RideScreen(rideId: id);
+
           },
         ),
       ],

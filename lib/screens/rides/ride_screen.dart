@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
@@ -7,10 +8,24 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
+import 'package:go_router/go_router.dart';
 
-import '../../models/join_request_model.dart'; // adjust path if needed
+import '../../models/join_request_model.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/ride_service.dart';
+
+part 'ride_screen_ui.dart';
+
+// Breakpoint where the map and the panel sit side by side.
+const double _wideBreakpoint = 720;
+
+// Quick replies shown above the chat input.
+const List<String> _quickReplies = [
+  'On my way',
+  "I'm at the pickup point",
+  'Running 5 min late',
+  'Thanks!',
+];
 
 class RideScreen extends StatefulWidget {
   final String rideId;
@@ -24,7 +39,8 @@ class RideScreen extends StatefulWidget {
   State<RideScreen> createState() => _RideScreenState();
 }
 
-class _RideScreenState extends State<RideScreen> {
+class _RideScreenState extends State<RideScreen>
+    with SingleTickerProviderStateMixin {
   late final _user = context.read<AuthProvider>().userModel!;
 
   late final DocumentReference<Map<String, dynamic>> _ride =
@@ -37,8 +53,19 @@ class _RideScreenState extends State<RideScreen> {
   StreamSubscription? _rideSub;
   StreamSubscription? _gpsSub;
   StreamSubscription? _locationSub;
+  StreamSubscription? _chatSub;
+  StreamSubscription? _requestsSub;
 
-  // Passengers already told that the driver is near the pickup point.
+  // Members / Chat tabs. Owned here so we know when the chat is on screen.
+  late final TabController _tabs = TabController(length: 2, vsync: this);
+
+  // Unread chat messages while the Chat tab is not showing.
+  int _unreadChat = 0;
+  bool _chatPrimed = false;
+
+  // Pending join requests seen so far (driver only).
+  int? _lastRequestCount;
+
   final Set<String> _notifiedNearby = {};
 
   Map<String, dynamic>? _data;
@@ -53,9 +80,16 @@ class _RideScreenState extends State<RideScreen> {
   bool _endingRide = false;
   bool _leavingRide = false;
   bool _removed = false;
+  bool _updatingAttendance = false;
 
-  // Created once so rebuilds (GPS / location updates) don't restart them,
-  // which caused the chat and member cards to flicker.
+  // Automatic destination completion.
+  int _destinationArrivalReadings = 0;
+  bool _isCompletingAtDestination = false;
+
+  // Width of the panel that holds Members / Chat. Set during build and used to
+  // size chat bubbles so they look right on phones, tablets and desktops.
+  double _panelWidth = 360;
+
   late final Stream<QuerySnapshot<Map<String, dynamic>>> _messagesStream =
   _ride
       .collection('messages')
@@ -63,46 +97,23 @@ class _RideScreenState extends State<RideScreen> {
       .limit(100)
       .snapshots();
 
-  // Pending passenger requests (driver only sees the panel).
   late final Stream<List<JoinRequestModel>> _requestsStream =
-  RideService().pendingRequests(widget.rideId, _user.uid);
+  RideService().pendingRequests(widget.rideId, _user.uid).asBroadcastStream();
 
-  // Notifications addressed to the current user.
   late final Stream<QuerySnapshot<Map<String, dynamic>>>
   _notificationsStream = _ride
       .collection('notifications')
       .where('recipientId', isEqualTo: _user.uid)
       .snapshots();
 
-  final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
-  _profileStreams = {};
+  // Plain references. Each widget that needs live data attaches its OWN
+  // listener through [_LiveDoc]; sharing one snapshots() stream between
+  // widgets made late listeners (like the profile sheet) wait forever.
+  DocumentReference<Map<String, dynamic>> _profileRef(String uid) =>
+      FirebaseFirestore.instance.collection('publicProfiles').doc(uid);
 
-  Stream<DocumentSnapshot<Map<String, dynamic>>> _profileStream(
-      String uid,
-      ) {
-    return _profileStreams.putIfAbsent(
-      uid,
-          () => FirebaseFirestore.instance
-          .collection('publicProfiles')
-          .doc(uid)
-          .snapshots(),
-    );
-  }
-
-  // One live attendance stream per member. Missing records default to Present,
-  // which keeps older rides compatible while new joins are initialized in
-  // RideService.approveRequest().
-  final Map<String, Stream<DocumentSnapshot<Map<String, dynamic>>>>
-  _attendanceStreams = {};
-
-  Stream<DocumentSnapshot<Map<String, dynamic>>> _attendanceStream(
-      String uid,
-      ) {
-    return _attendanceStreams.putIfAbsent(
-      uid,
-          () => _ride.collection('attendance').doc(uid).snapshots(),
-    );
-  }
+  DocumentReference<Map<String, dynamic>> _attendanceRef(String uid) =>
+      _ride.collection('attendance').doc(uid);
 
   bool get _isDriver => _data?['driverId'] == _user.uid;
 
@@ -114,6 +125,13 @@ class _RideScreenState extends State<RideScreen> {
   @override
   void initState() {
     super.initState();
+
+    _tabs.addListener(() {
+      if (_tabs.index == 1 && _unreadChat > 0 && mounted) {
+        setState(() => _unreadChat = 0);
+      }
+    });
+    _watchChat();
 
     _rideSub = _ride.snapshots().listen(
           (snapshot) {
@@ -143,6 +161,8 @@ class _RideScreenState extends State<RideScreen> {
           _data = newData;
           _notice = null;
         });
+
+        if (_isDriver && _requestsSub == null) _watchRequests();
 
         if (!isMember) {
           _stopLocationSharing();
@@ -184,6 +204,10 @@ class _RideScreenState extends State<RideScreen> {
       },
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // LOGIC
+  // ---------------------------------------------------------------------------
 
   // WATCH ALL MEMBER LOCATIONS
   void _watchOtherLocations() {
@@ -261,7 +285,11 @@ class _RideScreenState extends State<RideScreen> {
           );
 
           setState(() => _myLocation = point);
+
           _checkNearbyPickup(point);
+
+          // Only the driver's GPS can complete the ride.
+          _checkDestinationArrival(position, point);
 
           try {
             await _ride.collection('locations').doc(_user.uid).set({
@@ -284,6 +312,80 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
+  // DRIVER ONLY: CHECK WHETHER THE DESTINATION HAS BEEN REACHED.
+  void _checkDestinationArrival(
+      Position position,
+      LatLng currentPoint,
+      ) {
+    if (!_isDriver ||
+        _data?['active'] != true ||
+        _isCompletingAtDestination) {
+      return;
+    }
+
+    final destinationGeo = _data?['end'];
+
+    if (destinationGeo is! GeoPoint) return;
+
+    // Ignore inaccurate GPS readings.
+    if (position.accuracy > 25) {
+      _destinationArrivalReadings = 0;
+      return;
+    }
+
+    const distance = Distance();
+
+    final meters = distance.as(
+      LengthUnit.Meter,
+      currentPoint,
+      toLatLng(destinationGeo),
+    );
+
+    // Require three consecutive accurate readings within 50 metres.
+    if (meters <= 50) {
+      _destinationArrivalReadings++;
+
+      debugPrint(
+        'RIDE: Destination distance ${meters.toStringAsFixed(1)}m '
+            '($_destinationArrivalReadings/3 readings)',
+      );
+
+      if (_destinationArrivalReadings >= 3) {
+        _completeRideAtDestination();
+      }
+    } else {
+      _destinationArrivalReadings = 0;
+    }
+  }
+
+  // COMPLETE RIDE AUTOMATICALLY.
+  Future<void> _completeRideAtDestination() async {
+    if (_isCompletingAtDestination || !_isDriver) return;
+
+    _isCompletingAtDestination = true;
+
+    try {
+      await RideService().completeRideAtDestination(
+        rideId: widget.rideId,
+        driverId: _user.uid,
+      );
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('Destination reached! Ride completed.'),
+        ),
+      );
+    } catch (error) {
+      _isCompletingAtDestination = false;
+      _destinationArrivalReadings = 0;
+
+      _show('Unable to complete ride: $error');
+    }
+  }
+
   void _stopLocationSharing() {
     _gpsSub?.cancel();
     _gpsSub = null;
@@ -299,12 +401,117 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
+  // NEW CHAT MESSAGE - unread badge on the Chat tab + a quick heads-up.
+  void _watchChat() {
+    _chatSub = _ride
+        .collection('messages')
+        .orderBy('sentAt', descending: true)
+        .limit(1)
+        .snapshots()
+        .listen(
+          (snapshot) {
+        if (!mounted) return;
+
+        // The first snapshot is just the existing latest message.
+        if (!_chatPrimed) {
+          _chatPrimed = true;
+          return;
+        }
+
+        for (final change in snapshot.docChanges) {
+          if (change.type != DocumentChangeType.added) continue;
+
+          final message = change.doc.data();
+          if (message == null || message['senderId'] == _user.uid) continue;
+          if (!_memberIds.contains(_user.uid)) continue;
+
+          // Chat is already on screen: nothing to announce.
+          if (_tabs.index == 1) continue;
+
+          HapticFeedback.lightImpact();
+          setState(() => _unreadChat++);
+
+          ScaffoldMessenger.of(context)
+            ..clearSnackBars()
+            ..showSnackBar(
+              SnackBar(
+                behavior: SnackBarBehavior.floating,
+                duration: const Duration(seconds: 4),
+                content: Text(
+                  '${message['name'] ?? 'Member'}: ${message['text'] ?? ''}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                action: SnackBarAction(
+                  label: 'View',
+                  onPressed: () => _tabs.animateTo(1),
+                ),
+              ),
+            );
+        }
+      },
+      onError: (_) {},
+    );
+  }
+
+  // NEW JOIN REQUEST - driver only.
+  void _watchRequests() {
+    _requestsSub = _requestsStream.listen(
+          (requests) {
+        if (!mounted || !_isDriver) return;
+
+        final previous = _lastRequestCount;
+        _lastRequestCount = requests.length;
+
+        // First emission is the existing backlog; only announce increases.
+        if (previous == null || requests.length <= previous) return;
+
+        final added = requests.length - previous;
+
+        HapticFeedback.mediumImpact();
+
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            SnackBar(
+              behavior: SnackBarBehavior.floating,
+              content: Text(
+                added == 1
+                    ? 'New ride request. Review it below.'
+                    : '$added new ride requests. Review them below.',
+              ),
+            ),
+          );
+      },
+      onError: (_) {},
+    );
+  }
+
+  // Tells the approved passenger (shows in their bell inside this ride).
+  Future<void> _notifyApproved(JoinRequestModel request) async {
+    try {
+      // Adjust `userId` if your JoinRequestModel names this field differently.
+      final passengerId = (request as dynamic).userId?.toString();
+      if (passengerId == null || passengerId.isEmpty) return;
+
+      await _ride.collection('notifications').add({
+        'recipientId': passengerId,
+        'type': 'request_approved',
+        'message':
+        'You were approved to join "${_data?['title'] ?? 'this ride'}".',
+        'read': false,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+    } catch (_) {
+      // Approval already succeeded; a missed notification must not undo it.
+    }
+  }
+
   void _show(String message) {
     if (!mounted) return;
     setState(() => _notice = message);
   }
 
-  // UI ONLY: dismiss the inline notice
   void _dismissNotice() {
     if (!mounted) return;
     setState(() => _notice = null);
@@ -334,7 +541,6 @@ class _RideScreenState extends State<RideScreen> {
     _mapController.move(point, 16);
   }
 
-  // UI ONLY: re-fit the camera on the route or destination
   void _fitRoute(List<LatLng> route, LatLng? endPoint) {
     HapticFeedback.selectionClick();
 
@@ -352,11 +558,16 @@ class _RideScreenState extends State<RideScreen> {
 
   // PASSENGERS CAN UPDATE ONLY THEIR OWN ATTENDANCE.
   Future<void> _setMyAttendance(String status) async {
-    if (_isDriver || (status != 'present' && status != 'absent')) return;
+    if (_isDriver ||
+        _updatingAttendance ||
+        (status != 'present' && status != 'absent')) {
+      return;
+    }
+
+    setState(() => _updatingAttendance = true);
 
     try {
-      final attendanceRef =
-      _ride.collection('attendance').doc(_user.uid);
+      final attendanceRef = _ride.collection('attendance').doc(_user.uid);
 
       await FirebaseFirestore.instance.runTransaction((transaction) async {
         final rideSnapshot = await transaction.get(_ride);
@@ -366,6 +577,7 @@ class _RideScreenState extends State<RideScreen> {
         }
 
         final rideData = rideSnapshot.data()!;
+
         final memberIds = (rideData['memberIds'] as List? ?? [])
             .map((id) => id.toString())
             .toList();
@@ -374,13 +586,18 @@ class _RideScreenState extends State<RideScreen> {
           throw Exception('You are not an active member of this ride.');
         }
 
-        transaction.set(attendanceRef, {
-          'status': status,
-          'updatedAt': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
+        transaction.set(
+          attendanceRef,
+          {
+            'status': status,
+            'updatedAt': FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true),
+        );
       });
 
       if (!mounted) return;
+
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,
@@ -393,6 +610,10 @@ class _RideScreenState extends State<RideScreen> {
       );
     } catch (error) {
       _show(error.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) {
+        setState(() => _updatingAttendance = false);
+      }
     }
   }
 
@@ -400,6 +621,7 @@ class _RideScreenState extends State<RideScreen> {
   Future<void> _approveRequest(JoinRequestModel request) async {
     try {
       await RideService().approveRequest(request, widget.rideId, _user.uid);
+      _notifyApproved(request);
 
       if (!mounted) return;
 
@@ -432,9 +654,7 @@ class _RideScreenState extends State<RideScreen> {
       builder: (context) => AlertDialog(
         icon: const Icon(Icons.person_remove_alt_1_rounded),
         title: const Text('Remove passenger?'),
-        content: Text(
-          'Remove $name from this ride?',
-        ),
+        content: Text('Remove $name from this ride?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -455,12 +675,12 @@ class _RideScreenState extends State<RideScreen> {
     if (confirmed != true || !mounted) return;
 
     try {
-      // One batch: remove the member and their last known location.
       final batch = FirebaseFirestore.instance.batch();
 
       batch.update(_ride, {
         'memberIds': FieldValue.arrayRemove([uid]),
       });
+
       batch.delete(_ride.collection('locations').doc(uid));
 
       await batch.commit();
@@ -513,15 +733,12 @@ class _RideScreenState extends State<RideScreen> {
     setState(() => _leavingRide = true);
 
     try {
-      // Stop the GPS stream first so it cannot write a location
-      // after we are no longer a member.
       _stopLocationSharing();
 
-      // One batch: the location delete is checked against the state
-      // before the batch, when we are still a member.
       final batch = FirebaseFirestore.instance.batch();
 
       batch.delete(_ride.collection('locations').doc(_user.uid));
+
       batch.update(_ride, {
         'memberIds': FieldValue.arrayRemove([_user.uid]),
       });
@@ -540,8 +757,7 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
-  // DRIVER ONLY: tell each passenger once when the driver is near
-  // the common pickup point.
+  // DRIVER ONLY: NOTIFY PASSENGERS WHEN NEAR PICKUP.
   void _checkNearbyPickup(LatLng me) {
     if (!_isDriver || _data?['active'] != true) return;
 
@@ -571,97 +787,10 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
-  // FOCUS MAP ON THE PICKUP POINT
-  void _focusPickup(LatLng point) {
+  // Moves the map to a fixed point (pickup or destination).
+  void _focusPoint(LatLng point) {
     HapticFeedback.selectionClick();
     _mapController.move(point, 16);
-  }
-
-  // NOTIFICATION BELL
-  Widget _notificationBell() {
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _notificationsStream,
-      builder: (context, snapshot) {
-        final docs = snapshot.data?.docs ?? [];
-        final unread = docs.where((d) => d.data()['read'] != true).length;
-
-        return IconButton(
-          tooltip: 'Notifications',
-          onPressed: _showNotifications,
-          icon: Badge(
-            isLabelVisible: unread > 0,
-            label: Text('$unread'),
-            child: const Icon(Icons.notifications_rounded),
-          ),
-        );
-      },
-    );
-  }
-
-  void _showNotifications() {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      builder: (context) {
-        return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: _notificationsStream,
-          builder: (context, snapshot) {
-            final docs = (snapshot.data?.docs ?? []).toList()
-              ..sort((a, b) {
-                final at = (a.data()['createdAt'] as Timestamp?)
-                    ?.millisecondsSinceEpoch ??
-                    0;
-                final bt = (b.data()['createdAt'] as Timestamp?)
-                    ?.millisecondsSinceEpoch ??
-                    0;
-                return bt.compareTo(at);
-              });
-
-            if (docs.isEmpty) {
-              return const SizedBox(
-                height: 160,
-                child: Center(child: Text('No notifications yet.')),
-              );
-            }
-
-            return ListView.builder(
-              shrinkWrap: true,
-              itemCount: docs.length,
-              itemBuilder: (context, i) {
-                final n = docs[i].data();
-                final unread = n['read'] != true;
-
-                return ListTile(
-                  leading: Icon(
-                    n['type'] == 'pickup_nearby'
-                        ? Icons.directions_car_rounded
-                        : Icons.alt_route_rounded,
-                    color: unread ? Colors.teal : null,
-                  ),
-                  title: Text(
-                    n['message']?.toString() ?? 'Notification',
-                    style: TextStyle(
-                      fontWeight:
-                      unread ? FontWeight.bold : FontWeight.normal,
-                    ),
-                  ),
-                  trailing: Text(
-                    _timeLabel(n['createdAt']),
-                    style: const TextStyle(fontSize: 11),
-                  ),
-                );
-              },
-            );
-          },
-        );
-      },
-    ).whenComplete(() {
-      // Mark as read after the sheet closes so unread items stay
-      // highlighted while it is open.
-      RideService()
-          .markNotificationsRead(widget.rideId, _user.uid)
-          .catchError((_) {});
-    });
   }
 
   // SEND CHAT MESSAGE
@@ -703,7 +832,14 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
-  // END RIDE
+  // One-tap canned message.
+  void _sendQuickReply(String text) {
+    HapticFeedback.selectionClick();
+    _messageController.text = text;
+    _sendMessage();
+  }
+
+  // MANUALLY END RIDE
   Future<void> _endRide() async {
     if (!_isDriver || _endingRide) return;
 
@@ -748,777 +884,61 @@ class _RideScreenState extends State<RideScreen> {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // UI HELPERS (presentation only)
-  // ---------------------------------------------------------------------------
-
-  String _timeLabel(dynamic timestamp) {
-    if (timestamp is! Timestamp) return '';
-    final date = timestamp.toDate();
-    final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
-    final minute = date.minute.toString().padLeft(2, '0');
-    final period = date.hour >= 12 ? 'PM' : 'AM';
-    return '$hour:$minute $period';
-  }
-
-  Widget _appBarSpinner() {
-    return const SizedBox(
-      width: 18,
-      height: 18,
-      child: CircularProgressIndicator(strokeWidth: 2),
-    );
-  }
-
-  Widget _mapButton({
-    required IconData icon,
-    required String tooltip,
-    required VoidCallback onPressed,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-
-    return Material(
-      color: scheme.surface,
-      elevation: 3,
-      shape: const CircleBorder(),
-      child: IconButton(
-        tooltip: tooltip,
-        onPressed: onPressed,
-        icon: Icon(icon, color: scheme.onSurface),
-      ),
-    );
-  }
-
-  Widget _statusPill({
-    required bool active,
-    required bool sharing,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-
-    final Color dot;
-    final String label;
-
-    if (!active) {
-      dot = Colors.grey;
-      label = 'Ride ended';
-    } else if (sharing) {
-      dot = Colors.green;
-      label = 'Sharing live location';
-    } else {
-      dot = Colors.orange;
-      label = 'Getting your location...';
-    }
-
-    return Material(
-      color: scheme.surface.withValues(alpha: 0.95),
-      elevation: 3,
-      borderRadius: BorderRadius.circular(20),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.circle, size: 10, color: dot),
-            const SizedBox(width: 7),
-            Text(
-              label,
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _roleChip(bool driver) {
-    final scheme = Theme.of(context).colorScheme;
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: driver
-            ? Colors.deepPurple.withValues(alpha: 0.12)
-            : scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            driver ? Icons.directions_car_rounded : Icons.person_rounded,
-            size: 13,
-            color: driver ? Colors.deepPurple : scheme.onSurfaceVariant,
-          ),
-          const SizedBox(width: 4),
-          Text(
-            driver ? 'Driver' : 'Passenger',
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: driver ? Colors.deepPurple : scheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // PENDING RIDE REQUESTS PANEL (driver only)
-  Widget _requestsPanel() {
-    final scheme = Theme.of(context).colorScheme;
-
-    return StreamBuilder<List<JoinRequestModel>>(
-      stream: _requestsStream,
-      builder: (context, snapshot) {
-        final requests = snapshot.data ?? [];
-        if (requests.isEmpty) return const SizedBox.shrink();
-
-        return Container(
-          width: double.infinity,
-          constraints: const BoxConstraints(maxHeight: 150),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          color: scheme.tertiaryContainer.withValues(alpha: 0.5),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.how_to_reg_rounded, size: 18),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Ride requests (${requests.length})',
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                ],
-              ),
-              Expanded(
-                child: ListView.builder(
-                  itemCount: requests.length,
-                  itemBuilder: (context, i) {
-                    final r = requests[i];
-                    final hasPhoto = r.userPhotoUrl?.isNotEmpty ?? false;
-
-                    return ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: CircleAvatar(
-                        radius: 16,
-                        backgroundImage:
-                        hasPhoto ? NetworkImage(r.userPhotoUrl!) : null,
-                        child: hasPhoto
-                            ? null
-                            : const Icon(Icons.person, size: 18),
-                      ),
-                      title: Text(
-                        r.userName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: r.message == null
-                          ? null
-                          : Text(
-                        r.message!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: 'Decline',
-                            onPressed: () => _rejectRequest(r),
-                            icon: Icon(
-                              Icons.close_rounded,
-                              color: scheme.error,
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: 'Approve',
-                            onPressed: () => _approveRequest(r),
-                            icon: const Icon(
-                              Icons.check_circle_rounded,
-                              color: Colors.green,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  // MEMBER CARD: attendance (red/green) is separate from GPS presence.
-  Widget _memberCard(
-      String uid,
-      String driverId,
-      bool active,
-      ) {
-    final isMe = uid == _user.uid;
-    final isDriver = uid == driverId;
-
-    final location = isMe ? null : _others[uid];
-    final geo = isMe ? null : location?['point'];
-
-    DateTime? updatedAt;
-    final timestamp = location?['updatedAt'];
-    if (timestamp is Timestamp) updatedAt = timestamp.toDate();
-
-    final isLive = isMe
-        ? _myLocation != null
-        : geo is GeoPoint &&
-        updatedAt != null &&
-        DateTime.now().difference(updatedAt).inSeconds < 60;
-
-    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: _attendanceStream(uid),
-      builder: (context, attendanceSnapshot) {
-        final attendanceData = attendanceSnapshot.data?.data();
-        final attendanceStatus = attendanceData?['status']?.toString();
-        final attendanceKnown = !attendanceSnapshot.hasError;
-        final isPresent = attendanceStatus != 'absent';
-        final attendanceColor = !attendanceKnown
-            ? Theme.of(context).colorScheme.outline
-            : isPresent
-            ? Colors.green
-            : Colors.red;
-
-        return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-          stream: _profileStream(uid),
-          builder: (context, snapshot) {
-            final scheme = Theme.of(context).colorScheme;
-            final profile = snapshot.data?.data();
-            final name = profile?['displayName']?.toString() ??
-                (isMe ? _user.displayName : 'Member');
-            final username = profile?['username']?.toString() ?? '';
-            final photoURL = profile?['photoURL']?.toString();
-            final hasPhoto = photoURL != null && photoURL.isNotEmpty;
-
-            return Container(
-              width: 200,
-              margin: const EdgeInsets.only(right: 10),
-              child: Material(
-                color: isMe
-                    ? scheme.primaryContainer.withValues(alpha: 0.55)
-                    : scheme.surface,
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  side: BorderSide(color: attendanceColor, width: 1.8),
-                ),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(16),
-                  onTap: () {
-                    _focusMember(uid);
-                    _showMemberDetails(uid);
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Stack(
-                              clipBehavior: Clip.none,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.all(2),
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: attendanceColor,
-                                      width: 2.5,
-                                    ),
-                                  ),
-                                  child: CircleAvatar(
-                                    radius: 18,
-                                    backgroundImage:
-                                    hasPhoto ? NetworkImage(photoURL!) : null,
-                                    child: hasPhoto
-                                        ? null
-                                        : const Icon(Icons.person),
-                                  ),
-                                ),
-                                Positioned(
-                                  right: -1,
-                                  bottom: -1,
-                                  child: Container(
-                                    width: 12,
-                                    height: 12,
-                                    decoration: BoxDecoration(
-                                      color: isLive ? Colors.green : Colors.grey,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: scheme.surface,
-                                        width: 2,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(width: 9),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    isMe ? '$name (You)' : name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                  if (username.isNotEmpty)
-                                    Text(
-                                      '@$username',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: scheme.onSurfaceVariant,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            if (_isDriver && !isDriver && active)
-                              SizedBox(
-                                width: 28,
-                                height: 28,
-                                child: IconButton(
-                                  padding: EdgeInsets.zero,
-                                  tooltip: 'Remove passenger',
-                                  onPressed: () => _removeMember(uid, name),
-                                  icon: Icon(
-                                    Icons.person_remove_alt_1,
-                                    size: 18,
-                                    color: scheme.error,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        const Spacer(),
-                        Row(
-                          children: [
-                            _roleChip(isDriver),
-                            const Spacer(),
-                            Icon(
-                              !attendanceKnown
-                                  ? Icons.help_outline
-                                  : isPresent
-                                  ? Icons.check_circle
-                                  : Icons.cancel,
-                              color: attendanceColor,
-                              size: 14,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              !attendanceKnown
-                                  ? 'Unknown'
-                                  : isPresent
-                                  ? 'Present'
-                                  : 'Absent',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: attendanceColor,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Row(
-                          children: [
-                            Icon(
-                              Icons.circle,
-                              size: 8,
-                              color: isLive ? Colors.green : Colors.grey,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              isLive ? 'Live location' : 'Offline',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-
-  void _showMemberDetails(String uid) {
-    final isDriver = uid == _data?['driverId'];
-    final isMe = uid == _user.uid;
-
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (sheetContext) {
-        return FutureBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-          future: FirebaseFirestore.instance
-              .collection('publicProfiles')
-              .doc(uid)
-              .get()
-              .timeout(const Duration(seconds: 10)),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const Padding(
-                padding: EdgeInsets.all(30),
-                child: Center(child: CircularProgressIndicator()),
-              );
-            }
-
-            if (snapshot.hasError) {
-              return const Padding(
-                padding: EdgeInsets.all(30),
-                child: Center(
-                  child: Text('Could not load profile. Please try again.'),
-                ),
-              );
-            }
-
-            final profile = snapshot.data?.data() ?? {};
-            final name = profile['displayName']?.toString() ??
-                (isMe ? _user.displayName : 'Member');
-            final username = profile['username']?.toString() ?? '';
-            final photo = profile['photoURL']?.toString();
-
-            final location = isMe ? null : _others[uid];
-            final geo = location?['point'];
-            final timestamp = location?['updatedAt'];
-            final isLive = isMe
-                ? _myLocation != null
-                : geo is GeoPoint &&
-                timestamp is Timestamp &&
-                DateTime.now()
-                    .difference(timestamp.toDate())
-                    .inSeconds <
-                    60;
-
-            final active = _data?['active'] == true;
-            final isCurrentMember = _memberIds.contains(_user.uid);
-
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(24, 10, 24, 30),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircleAvatar(
-                    radius: 40,
-                    backgroundImage: photo != null && photo.isNotEmpty
-                        ? NetworkImage(photo)
-                        : null,
-                    child: photo == null || photo.isEmpty
-                        ? const Icon(Icons.person, size: 40)
-                        : null,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    name,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  if (username.isNotEmpty) Text('@$username'),
-                  const SizedBox(height: 12),
-                  _roleChip(isDriver),
-                  const SizedBox(height: 12),
-
-                  // Attendance is live for everyone viewing this profile.
-                  StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-                    stream: _attendanceStream(uid),
-                    builder: (context, attendanceSnapshot) {
-                      final status = attendanceSnapshot.data
-                          ?.data()?['status']
-                          ?.toString();
-                      final known = !attendanceSnapshot.hasError;
-                      final isPresent = status != 'absent';
-                      final attendanceColor = !known
-                          ? Theme.of(context).colorScheme.outline
-                          : isPresent
-                          ? Colors.green
-                          : Colors.red;
-
-                      return Column(
-                        children: [
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: Icon(
-                              !known
-                                  ? Icons.help_outline
-                                  : isPresent
-                                  ? Icons.check_circle
-                                  : Icons.cancel,
-                              color: attendanceColor,
-                            ),
-                            title: const Text('Attendance'),
-                            subtitle: Text(
-                              !known
-                                  ? 'Unable to load attendance'
-                                  : isPresent
-                                  ? 'Present'
-                                  : 'Absent',
-                              style: TextStyle(
-                                color: attendanceColor,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                          if (isMe &&
-                              !isDriver &&
-                              active &&
-                              isCurrentMember)
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton.icon(
-                                style: FilledButton.styleFrom(
-                                  backgroundColor: isPresent
-                                      ? Colors.red
-                                      : Colors.green,
-                                  foregroundColor: Colors.white,
-                                ),
-                                onPressed: !known
-                                    ? null
-                                    : () => _setMyAttendance(
-                                  isPresent ? 'absent' : 'present',
-                                ),
-                                icon: Icon(
-                                  isPresent
-                                      ? Icons.event_busy
-                                      : Icons.event_available,
-                                ),
-                                label: Text(
-                                  isPresent
-                                      ? 'Mark Myself Absent'
-                                      : 'Mark Myself Present',
-                                ),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
-                  ),
-
-                  const SizedBox(height: 8),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(
-                      Icons.circle,
-                      size: 13,
-                      color: isLive ? Colors.green : Colors.grey,
-                    ),
-                    title: const Text('Location status'),
-                    subtitle: Text(
-                      isLive
-                          ? 'Sharing live location'
-                          : 'Offline / Location unavailable',
-                    ),
-                  ),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.access_time),
-                    title: const Text('Last location update'),
-                    subtitle: Text(
-                      _timeLabel(timestamp).isEmpty
-                          ? 'No recent location update'
-                          : _timeLabel(timestamp),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-
-  Marker _marker(
-      LatLng point,
-      IconData icon,
-      Color color,
-      String label, {
-        VoidCallback? onTap,
-      }) {
-    return Marker(
-      point: point,
-      width: 110,
-      height: 70,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Column(
-          children: [
-            Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: color,
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 2.5),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black26,
-                    blurRadius: 6,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Icon(icon, color: Colors.white, size: 18),
-            ),
-            const SizedBox(height: 3),
-            Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 7,
-                vertical: 2,
-              ),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(8),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black26,
-                    blurRadius: 4,
-                  ),
-                ],
-              ),
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.black,
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-  Widget _chatBubble(Map<String, dynamic> message) {
-    final scheme = Theme.of(context).colorScheme;
-    final isMe = message['senderId'] == _user.uid;
-    final time = _timeLabel(message['sentAt']);
-
-    return Align(
-      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.78,
-        ),
-        child: Container(
-          margin: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 3,
-          ),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-          decoration: BoxDecoration(
-            color: isMe
-                ? scheme.primaryContainer
-                : scheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(16),
-              topRight: const Radius.circular(16),
-              bottomLeft: Radius.circular(isMe ? 16 : 4),
-              bottomRight: Radius.circular(isMe ? 4 : 16),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (!isMe)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 2),
-                  child: Text(
-                    message['name']?.toString() ?? 'Member',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                      color: scheme.primary,
-                    ),
-                  ),
-                ),
-              Text(
-                message['text']?.toString() ?? '',
-                style: const TextStyle(fontSize: 14.5),
-              ),
-              if (time.isNotEmpty)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      time,
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _centeredMessage(IconData icon, String text) {
-    final scheme = Theme.of(context).colorScheme;
-
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 36, color: scheme.outline),
-          const SizedBox(height: 8),
-          Text(
-            text,
-            style: TextStyle(color: scheme.onSurfaceVariant),
-          ),
-        ],
-      ),
-    );
-  }
-
   @override
   void dispose() {
     _rideSub?.cancel();
     _gpsSub?.cancel();
     _locationSub?.cancel();
+    _chatSub?.cancel();
+    _requestsSub?.cancel();
+    _tabs.dispose();
     _messageController.dispose();
 
     super.dispose();
   }
+// ---------------------------------------------------------------------------
+// CREATE RETURN RIDE
+// ---------------------------------------------------------------------------
+
+  void _createReturnRide() {
+    if (!_isDriver || _data == null) return;
+
+    final data = _data!;
+
+    if (data['active'] == true || data['status'] != 'completed') {
+      _show('Return ride is available after completing the ride.');
+      return;
+    }
+
+    final originalStart = data['start'];
+    final originalEnd = data['end'];
+
+    if (originalStart is! GeoPoint || originalEnd is! GeoPoint) {
+      _show('Original ride locations are unavailable.');
+      return;
+    }
+
+    final originalTitle = data['title']?.toString() ?? 'Ride';
+
+    context.push(
+      '/create-ride',
+      extra: {
+        'name': 'Return: $originalTitle',
+
+        // Reverse the original route.
+        'start': originalEnd,
+        'end': originalStart,
+
+        // New pickup defaults to the new starting location.
+        'pickup': originalEnd,
+
+        'mode': 'reuse',
+      },
+    );
+  }
+  // ---------------------------------------------------------------------------
+  // BUILD
+  // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -1533,31 +953,34 @@ class _RideScreenState extends State<RideScreen> {
         body: Center(
           child: Padding(
             padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (missing)
-                  Icon(
-                    Icons.route_outlined,
-                    size: 48,
-                    color: scheme.outline,
-                  )
-                else
-                  const CircularProgressIndicator(),
-                const SizedBox(height: 16),
-                Text(
-                  _notice ?? 'Loading ride...',
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.bodyLarge,
-                ),
-                if (missing) ...[
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (missing)
+                    Icon(
+                      Icons.route_outlined,
+                      size: 48,
+                      color: scheme.outline,
+                    )
+                  else
+                    const CircularProgressIndicator(),
                   const SizedBox(height: 16),
-                  FilledButton.tonal(
-                    onPressed: () => Navigator.of(context).maybePop(),
-                    child: const Text('Go back'),
+                  Text(
+                    _notice ?? 'Loading ride...',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyLarge,
                   ),
+                  if (missing) ...[
+                    const SizedBox(height: 16),
+                    FilledButton.tonal(
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      child: const Text('Go back'),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -1565,6 +988,9 @@ class _RideScreenState extends State<RideScreen> {
     }
 
     final active = data['active'] == true;
+
+    final rideStatus = data['status']?.toString() ?? 'ended';
+    final isCompleted = !active && rideStatus == 'completed';
 
     final members = _memberIds;
     final driverId = data['driverId']?.toString() ?? '';
@@ -1624,448 +1050,334 @@ class _RideScreenState extends State<RideScreen> {
     ];
 
     final isMember = members.contains(_user.uid);
+    final busyWithMenuAction = _endingRide || _leavingRide;
 
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 0,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              data['title']?.toString() ?? 'Ride',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
+    final mapWidget = _mapView(
+      route: route,
+      endPoint: endPoint,
+      pickupPoint: pickupPoint,
+      markers: markers,
+      active: active,
+      isCompleted: isCompleted,
+    );
+
+    // Keep large accessibility font sizes from breaking the layout.
+    return MediaQuery.withClampedTextScaling(
+      minScaleFactor: 0.9,
+      maxScaleFactor: 1.3,
+      child: Scaffold(
+        appBar: AppBar(
+          titleSpacing: 0,
+          centerTitle: false,
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                data['title']?.toString() ?? 'Ride',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
-            ),
-            Text(
-              active
-                  ? '${members.length} of $maxMembers members'
-                  : 'Ride ended',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.normal,
-                color: scheme.onSurfaceVariant,
+              Text(
+                active
+                    ? '${members.length} of $maxMembers members'
+                    : isCompleted
+                    ? 'Ride completed'
+                    : 'Ride ended',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.normal,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
-            ),
+            ],
+          ),
+          actions: [
+            if (isMember) _notificationBell(),
+            // End / Leave live in an overflow menu so they can't be tapped
+            // by accident. Both still ask for confirmation.
+            if (active)
+              busyWithMenuAction
+                  ? _appBarSpinner()
+                  : PopupMenuButton<String>(
+                tooltip: 'More',
+                onSelected: (value) {
+                  if (value == 'end') _endRide();
+                  if (value == 'leave') _leaveRide();
+                },
+                itemBuilder: (context) => [
+                  PopupMenuItem<String>(
+                    value: _isDriver ? 'end' : 'leave',
+                    child: Row(
+                      children: [
+                        Icon(
+                          _isDriver
+                              ? Icons.stop_circle_outlined
+                              : Icons.logout_rounded,
+                          color: scheme.error,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          _isDriver ? 'End ride' : 'Leave ride',
+                          style: TextStyle(color: scheme.error),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
           ],
         ),
-        actions: [
-          if (isMember) _notificationBell(),
-          if (active && _isDriver)
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: scheme.error,
-                  backgroundColor: scheme.errorContainer.withValues(alpha: 0.5),
-                ),
-                onPressed: _endingRide ? null : _endRide,
-                icon: _endingRide
-                    ? _appBarSpinner()
-                    : const Icon(Icons.stop_circle_outlined, size: 18),
-                label: const Text('End Ride'),
-              ),
-            ),
-          if (active && !_isDriver)
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: scheme.error,
-                  backgroundColor: scheme.errorContainer.withValues(alpha: 0.5),
-                ),
-                onPressed: _leavingRide ? null : _leaveRide,
-                icon: _leavingRide
-                    ? _appBarSpinner()
-                    : const Icon(Icons.logout_rounded, size: 18),
-                label: const Text('Leave'),
-              ),
-            ),
-        ],
-      ),
-      body: Column(
-        children: [
-          if (!active)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(
-                horizontal: 14,
-                vertical: 10,
-              ),
-              color: scheme.surfaceContainerHighest,
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.info_outline,
-                    size: 20,
-                    color: scheme.onSurfaceVariant,
+        // Side insets matter in landscape (notches / rounded corners).
+        body: SafeArea(
+          top: false,
+          bottom: false,
+          child: Column(
+            children: [
+              if (!active)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
                   ),
-                  const SizedBox(width: 10),
-                  const Expanded(
-                    child: Text('This ride has ended.'),
-                  ),
-                ],
-              ),
-            ),
-
-          AnimatedSize(
-            duration: const Duration(milliseconds: 200),
-            alignment: Alignment.topCenter,
-            child: _notice == null
-                ? const SizedBox(width: double.infinity)
-                : Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(14, 6, 4, 6),
-              color: scheme.errorContainer,
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.error_outline,
-                    size: 20,
-                    color: scheme.onErrorContainer,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      _notice!,
-                      style: TextStyle(
-                        color: scheme.onErrorContainer,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    tooltip: 'Dismiss',
-                    onPressed: _dismissNotice,
-                    icon: Icon(
-                      Icons.close,
-                      size: 18,
-                      color: scheme.onErrorContainer,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          // VEHICLE DETAILS + SEATS
-          if (data['vehicleName'] != null)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              color: scheme.surfaceContainerLow,
-              child: Row(
-                children: [
-                  const Icon(Icons.directions_car_rounded, size: 18),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '${data['vehicleName']}  \u2022  ${data['vehicleNumber'] ?? ''}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    !active
-                        ? ''
-                        : seatsLeft == 0
-                        ? 'Full'
-                        : '$seatsLeft seat${seatsLeft == 1 ? '' : 's'} left',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: seatsLeft == 0 ? scheme.error : Colors.green,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-          // MAP
-          Expanded(
-            flex: keyboardOpen ? 1 : 3,
-            child: Stack(
-              children: [
-                FlutterMap(
-                  mapController: _mapController,
-                  options: MapOptions(
-                    initialCameraFit: route.length >= 2
-                        ? CameraFit.coordinates(
-                      coordinates: route,
-                      padding: const EdgeInsets.all(40),
-                    )
-                        : CameraFit.bounds(
-                      bounds: LatLngBounds(
-                        endPoint ?? const LatLng(21.1702, 72.8311),
-                        endPoint ?? const LatLng(21.1702, 72.8311),
-                      ),
-                      padding: const EdgeInsets.all(40),
-                    ),
-                    initialCenter: const LatLng(21.1702, 72.8311),
-                    initialZoom: 12,
-                  ),
-                  children: [
-                    TileLayer(
-                      urlTemplate:
-                      'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      userAgentPackageName: 'com.pubsub.pubsub_chat',
-                    ),
-                    if (route.length >= 2)
-                      PolylineLayer(
-                        polylines: [
-                          Polyline(
-                            points: route,
-                            strokeWidth: 5,
-                            color: Colors.indigo,
-                            borderStrokeWidth: 2,
-                            borderColor: Colors.white,
+                  color: scheme.surfaceContainerHighest,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            isCompleted
+                                ? Icons.check_circle_outline
+                                : Icons.info_outline,
+                            size: 20,
+                            color: isCompleted
+                                ? Colors.green
+                                : scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              isCompleted
+                                  ? 'Destination reached. This ride is completed.'
+                                  : 'This ride has been manually ended.',
+                            ),
                           ),
                         ],
                       ),
-                    MarkerLayer(markers: markers),
-                    const SimpleAttributionWidget(
-                      source: Text('OpenStreetMap contributors'),
-                    ),
-                  ],
-                ),
-                Positioned(
-                  top: 10,
-                  left: 10,
-                  child: _statusPill(
-                    active: active,
-                    sharing: _myLocation != null,
-                  ),
-                ),
-                Positioned(
-                  right: 10,
-                  top: 10,
-                  child: Column(
-                    children: [
-                      _mapButton(
-                        icon: Icons.fit_screen_rounded,
-                        tooltip: 'Show full route',
-                        onPressed: () => _fitRoute(route, endPoint),
-                      ),
-                      const SizedBox(height: 8),
-                      _mapButton(
-                        icon: Icons.my_location,
-                        tooltip: 'Go to my location',
-                        onPressed: () => _focusMember(_user.uid),
-                      ),
-                      if (pickupPoint != null) ...[
-                        const SizedBox(height: 8),
-                        _mapButton(
-                          icon: Icons.place_rounded,
-                          tooltip: 'Go to pickup point',
-                          onPressed: () => _focusPickup(pickupPoint),
+
+                      // Only the driver can create a return ride,
+                      // and only after automatic destination completion.
+                      if (isCompleted && _isDriver) ...[
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: _createReturnRide,
+                            icon: const Icon(Icons.swap_horiz_rounded),
+                            label: const Text('Create Return Ride'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: const Color(0xFF526FD1),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ],
                   ),
                 ),
-              ],
-            ),
-          ),
 
-          // MEMBER MANAGER (hidden while typing to give chat more room)
-          AnimatedSize(
-            duration: const Duration(milliseconds: 200),
-            alignment: Alignment.topCenter,
-            child: keyboardOpen
-                ? const SizedBox(width: double.infinity)
-                : Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerLow,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+              AnimatedSize(
+                duration: const Duration(milliseconds: 200),
+                alignment: Alignment.topCenter,
+                child: _notice == null
+                    ? const SizedBox(width: double.infinity)
+                    : Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(14, 6, 4, 6),
+                  color: scheme.errorContainer,
+                  child: Row(
                     children: [
-                      const Icon(Icons.groups_rounded),
-                      const SizedBox(width: 8),
-                      const Text(
-                        'Ride Members',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 15,
+                      Icon(
+                        Icons.error_outline,
+                        size: 20,
+                        color: scheme.onErrorContainer,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _notice!,
+                          style: TextStyle(
+                            color: scheme.onErrorContainer,
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: scheme.primaryContainer,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          '${members.length}/$maxMembers',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                          ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Dismiss',
+                        onPressed: _dismissNotice,
+                        icon: Icon(
+                          Icons.close,
+                          size: 18,
+                          color: scheme.onErrorContainer,
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    height: 108,
-                    child: ListView.builder(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: members.length,
-                      itemBuilder: (context, index) {
-                        return _memberCard(
-                          members[index],
-                          driverId,
-                          active,
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          // PASSENGER REQUESTS (driver only)
-          if (active && _isDriver && !keyboardOpen) _requestsPanel(),
-
-          const Divider(height: 1),
-
-          // CHAT HEADER
-          Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 8,
-            ),
-            child: Row(
-              children: [
-                const Icon(Icons.chat_bubble_outline_rounded, size: 20),
-                const SizedBox(width: 8),
-                const Text(
-                  'Ride Chat',
-                  style: TextStyle(fontWeight: FontWeight.bold),
                 ),
-                const Spacer(),
-                _roleChip(_isDriver),
-              ],
-            ),
-          ),
+              ),
 
-          // CHAT MESSAGES
-          Expanded(
-            flex: 2,
-            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: _messagesStream,
-              builder: (context, snapshot) {
-                if (snapshot.hasError && !snapshot.hasData) {
-                  return _centeredMessage(
-                    Icons.cloud_off_outlined,
-                    'Unable to load chat.',
-                  );
-                }
-
-                // Only show the spinner on the very first load.
-                if (!snapshot.hasData) {
-                  return const Center(
-                    child: CircularProgressIndicator(),
-                  );
-                }
-
-                final messages = snapshot.data?.docs ?? [];
-
-                if (messages.isEmpty) {
-                  return _centeredMessage(
-                    Icons.waving_hand_outlined,
-                    'No messages yet. Say hello!',
-                  );
-                }
-
-                return ListView.builder(
-                  reverse: true,
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  itemCount: messages.length,
-                  itemBuilder: (context, index) {
-                    final doc = messages[index];
-
-                    return KeyedSubtree(
-                      key: ValueKey(doc.id),
-                      child: _chatBubble(doc.data()),
-                    );
-                  },
-                );
-              },
-            ),
-          ),
-
-          // MESSAGE INPUT
-          if (active && isMember)
-            SafeArea(
-              top: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 4, 8, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _messageController,
-                        textCapitalization: TextCapitalization.sentences,
-                        textInputAction: TextInputAction.send,
-                        minLines: 1,
-                        maxLines: 3,
-                        onSubmitted: (_) => _sendMessage(),
-                        decoration: InputDecoration(
-                          hintText: 'Write a message...',
-                          filled: true,
-                          fillColor: scheme.surfaceContainerHighest,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 10,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(26),
-                            borderSide: BorderSide.none,
+              // VEHICLE DETAILS + SEATS
+              if (data['vehicleName'] != null)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  color: scheme.surfaceContainerLow,
+                  child: Row(
+                    children: [
+                      const Icon(Icons.directions_car_rounded, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${data['vehicleName']}  \u2022  ${data['vehicleNumber'] ?? ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    IconButton.filled(
-                      tooltip: 'Send',
-                      onPressed: _sending ? null : _sendMessage,
-                      icon: _sending
-                          ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
+                      if (active) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: (seatsLeft == 0
+                                ? scheme.error
+                                : Colors.green)
+                                .withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            seatsLeft == 0
+                                ? 'Full'
+                                : '$seatsLeft seat${seatsLeft == 1 ? '' : 's'} left',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: seatsLeft == 0
+                                  ? scheme.error
+                                  : Colors.green,
+                            ),
+                          ),
                         ),
-                      )
-                          : const Icon(Icons.send_rounded),
-                    ),
-                  ],
+                      ],
+                    ],
+                  ),
+                ),
+
+              // MAIN AREA - adapts to whatever space it is given.
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    final w = box.maxWidth;
+                    final h = box.maxHeight;
+                    final wide = w >= _wideBreakpoint;
+
+                    // WIDE (tablet, desktop, phone landscape):
+                    // map on the left, panel on the right.
+                    if (wide) {
+                      final panelW = (w * 0.36).clamp(340.0, 480.0);
+                      _panelWidth = panelW;
+
+                      return Row(
+                        children: [
+                          Expanded(
+                            child: Padding(
+                              padding:
+                              const EdgeInsets.fromLTRB(12, 8, 6, 12),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(22),
+                                child: mapWidget,
+                              ),
+                            ),
+                          ),
+                          SizedBox(
+                            width: panelW,
+                            child: Padding(
+                              padding:
+                              const EdgeInsets.fromLTRB(6, 8, 12, 12),
+                              child: _panel(
+                                members: members,
+                                driverId: driverId,
+                                active: active,
+                                isMember: isMember,
+                                maxMembers: maxMembers,
+                                keyboardOpen: keyboardOpen,
+                                wide: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    }
+
+                    // NARROW (portrait phones, split-screen):
+                    // map on top, panel below.
+                    _panelWidth = w;
+
+                    final fraction = keyboardOpen ? 0.2 : 0.42;
+                    final mapH = math.min(
+                      h * 0.6,
+                      math.max(120.0, h * fraction),
+                    );
+
+                    return Column(
+                      children: [
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          curve: Curves.easeOut,
+                          height: mapH,
+                          width: double.infinity,
+                          child: mapWidget,
+                        ),
+                        Expanded(
+                          child: _panel(
+                            members: members,
+                            driverId: driverId,
+                            active: active,
+                            isMember: isMember,
+                            maxMembers: maxMembers,
+                            keyboardOpen: keyboardOpen,
+                            wide: false,
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ),
-            )
-          else
-            const SafeArea(
-              top: false,
-              child: SizedBox(height: 4),
-            ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }
