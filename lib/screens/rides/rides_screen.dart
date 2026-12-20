@@ -1,3 +1,4 @@
+
 import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -8,6 +9,7 @@ import 'package:provider/provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/ride_service.dart';
 import 'saved_routes_screen.dart';
+import 'notifications_screen.dart';
 
 enum _RideFilter { all, active, ended }
 
@@ -26,8 +28,6 @@ class _C {
 }
 
 class RidesScreen extends StatefulWidget {
-  // Kept only so existing routes that pass inviteId still compile.
-  // It is no longer used: rides are joined by request, not by link.
   final String? inviteId;
   final bool embedded;
 
@@ -48,7 +48,6 @@ class _RidesScreenState extends State<RidesScreen> {
   late Stream<QuerySnapshot<Map<String, dynamic>>> _ridesStream;
   _RideFilter _filter = _RideFilter.all;
 
-  // Layout tuning.
   static const double _maxContentWidth = 1200;
   static const double _wideBreakpoint = 720;
   static const double _cardMaxWidth = 440;
@@ -68,6 +67,72 @@ class _RidesScreenState extends State<RidesScreen> {
         .snapshots();
   }
 
+  // ───────────────────────── Notifications ─────────────────────────
+
+  Widget _buildNotificationButton() {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: FirebaseFirestore.instance
+          .collection('users')
+          .doc(_uid)
+          .collection('notifications')
+          .where('read', isEqualTo: false)
+          .snapshots(),
+      builder: (context, snapshot) {
+        final count = snapshot.data?.docs.length ?? 0;
+
+        return IconButton(
+          tooltip: 'Notifications',
+          onPressed: () {
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => NotificationsScreen(uid: _uid),
+              ),
+            );
+          },
+          icon: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              const Icon(
+                Icons.notifications_none_rounded,
+                size: 25,
+                color: _C.ink,
+              ),
+              if (count > 0)
+                Positioned(
+                  right: -7,
+                  top: -6,
+                  child: Container(
+                    constraints: const BoxConstraints(
+                      minWidth: 18,
+                      minHeight: 18,
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
+                    decoration: const BoxDecoration(
+                      color: Colors.redAccent,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Center(
+                      child: Text(
+                        count > 99 ? '99+' : '$count',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   // ───────────────────────── Menu actions ─────────────────────────
 
   void _onMenuSelected(_RideMenu item) {
@@ -79,7 +144,6 @@ class _RidesScreenState extends State<RidesScreen> {
         _pickSavedRoute();
         break;
       case _RideMenu.manageSaved:
-      // Opened directly, so no new route entry is needed in the router.
         Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => const SavedRoutesScreen(),
@@ -89,8 +153,10 @@ class _RidesScreenState extends State<RidesScreen> {
     }
   }
 
-  // Starts the create-ride screen with a saved route already filled in.
-  void _createFromSavedRoute(String routeId, Map<String, dynamic> data) {
+  void _createFromSavedRoute(
+      String routeId,
+      Map<String, dynamic> data,
+      ) {
     context.push(
       '/create-ride',
       extra: {
@@ -112,7 +178,8 @@ class _RidesScreenState extends State<RidesScreen> {
       useSafeArea: true,
       constraints: const BoxConstraints(maxWidth: 560),
       builder: (sheetContext) {
-        final maxHeight = MediaQuery.of(sheetContext).size.height * 0.7;
+        final maxHeight =
+            MediaQuery.of(sheetContext).size.height * 0.7;
 
         return ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -158,7 +225,9 @@ class _RidesScreenState extends State<RidesScreen> {
                     if (!snapshot.hasData) {
                       return const Padding(
                         padding: EdgeInsets.all(28),
-                        child: Center(child: CircularProgressIndicator()),
+                        child: Center(
+                          child: CircularProgressIndicator(),
+                        ),
                       );
                     }
 
@@ -198,7 +267,9 @@ class _RidesScreenState extends State<RidesScreen> {
                             FilledButton.icon(
                               onPressed: () {
                                 Navigator.pop(sheetContext);
-                                if (mounted) context.push('/create-ride');
+                                if (mounted) {
+                                  context.push('/create-ride');
+                                }
                               },
                               icon: const Icon(Icons.add_road),
                               label: const Text('Create new ride'),
@@ -215,7 +286,8 @@ class _RidesScreenState extends State<RidesScreen> {
                       shrinkWrap: true,
                       padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
                       itemCount: routes.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      separatorBuilder: (_, __) =>
+                      const SizedBox(height: 8),
                       itemBuilder: (context, index) {
                         final doc = routes[index];
                         final data = doc.data();
@@ -291,6 +363,10 @@ class _RidesScreenState extends State<RidesScreen> {
         title: const Text('My Rides'),
         backgroundColor: _C.bg,
         surfaceTintColor: Colors.transparent,
+        actions: [
+          _buildNotificationButton(),
+          const SizedBox(width: 8),
+        ],
       ),
       body: content,
       floatingActionButton: FloatingActionButton.extended(
@@ -319,10 +395,11 @@ class _RidesScreenState extends State<RidesScreen> {
               final w = box.maxWidth;
               final wide = w >= _wideBreakpoint;
 
-              // Side gutter: 16/24 on small screens, grows to centre the
-              // content once the screen is wider than the max content width.
               final basePad = wide ? 24.0 : 16.0;
-              final side = math.max(basePad, (w - _maxContentWidth) / 2);
+              final side = math.max(
+                basePad,
+                (w - _maxContentWidth) / 2,
+              );
 
               Widget boxed(Widget child) => SliverToBoxAdapter(
                 child: Padding(
@@ -337,11 +414,13 @@ class _RidesScreenState extends State<RidesScreen> {
                   if (widget.embedded) boxed(_buildHeader(wide)),
                   boxed(_buildActions(wide)),
                   if (docs.isNotEmpty)
-                    boxed(_buildFilterChips(
-                      docs.length,
-                      activeCount,
-                      endedCount,
-                    )),
+                    boxed(
+                      _buildFilterChips(
+                        docs.length,
+                        activeCount,
+                        endedCount,
+                      ),
+                    ),
                   ..._buildBodySlivers(snapshot, docs, side),
                 ],
               );
@@ -362,17 +441,22 @@ class _RidesScreenState extends State<RidesScreen> {
       child: child,
     );
 
-    if (snapshot.hasError) return [fill(_buildErrorState())];
+    if (snapshot.hasError) {
+      return [fill(_buildErrorState())];
+    }
 
-    if (snapshot.connectionState == ConnectionState.waiting && docs.isEmpty) {
+    if (snapshot.connectionState == ConnectionState.waiting &&
+        docs.isEmpty) {
       return [_gridSliver(side, 6, (_, __) => _skeletonCard())];
     }
 
-    if (docs.isEmpty) return [fill(_buildEmptyState())];
+    if (docs.isEmpty) {
+      return [fill(_buildEmptyState())];
+    }
 
-    // Active rides first; order within each group stays newest-first.
     final filtered = docs.where((d) {
       final active = d.data()['active'] == true;
+
       switch (_filter) {
         case _RideFilter.all:
           return true;
@@ -388,7 +472,9 @@ class _RidesScreenState extends State<RidesScreen> {
         return aa.compareTo(bb);
       });
 
-    if (filtered.isEmpty) return [fill(_buildFilterEmpty())];
+    if (filtered.isEmpty) {
+      return [fill(_buildFilterEmpty())];
+    }
 
     return [
       _gridSliver(side, filtered.length, (context, index) {
@@ -408,22 +494,21 @@ class _RidesScreenState extends State<RidesScreen> {
     ];
   }
 
-  // One column on phones, two on tablets, three on desktops - card width
-  // stays comfortable and the height follows the user's text size.
   Widget _gridSliver(
       double side,
       int count,
       Widget Function(BuildContext, int) builder,
       ) {
     final scale =
-        MediaQuery.textScalerOf(context).scale(14).clamp(14.0, 22.0) / 14;
+        MediaQuery.textScalerOf(context).scale(14).clamp(14.0, 22.0) /
+            14;
 
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(
         side,
         4,
         side,
-        widget.embedded ? 24 : 96, // room for the FAB only when it exists
+        widget.embedded ? 24 : 96,
       ),
       sliver: SliverGrid(
         gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
@@ -470,14 +555,16 @@ class _RidesScreenState extends State<RidesScreen> {
           const SizedBox(height: 5),
           Text(
             'Manage your rides and travel together.',
-            style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 13),
+            style: TextStyle(
+              color: Colors.blueGrey.shade500,
+              fontSize: 13,
+            ),
           ),
         ],
       ),
     );
   }
 
-  // Square menu button that sits beside "Find a Ride".
   Widget _buildOptionsMenu() {
     PopupMenuItem<_RideMenu> item(
         _RideMenu value,
@@ -525,7 +612,10 @@ class _RidesScreenState extends State<RidesScreen> {
           borderRadius: BorderRadius.circular(14),
           border: Border.all(color: _C.primary, width: 1.2),
         ),
-        child: const Icon(Icons.more_vert_rounded, color: _C.primary),
+        child: const Icon(
+          Icons.more_vert_rounded,
+          color: _C.primary,
+        ),
       ),
     );
   }
@@ -534,26 +624,39 @@ class _RidesScreenState extends State<RidesScreen> {
     final findButton = FilledButton.icon(
       onPressed: () => context.push('/find-rides'),
       icon: const Icon(Icons.search_rounded),
-      label: const Text('Find a Ride', overflow: TextOverflow.ellipsis),
+      label: const Text(
+        'Find a Ride',
+        overflow: TextOverflow.ellipsis,
+      ),
       style: FilledButton.styleFrom(
         backgroundColor: _C.primary,
         foregroundColor: Colors.white,
         minimumSize: const Size(0, 48),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
       ),
     );
 
-    // Find a Ride takes the width; the options menu sits beside it.
     return Padding(
-      padding: EdgeInsets.fromLTRB(0, widget.embedded ? 14 : 12, 0, 8),
+      padding: EdgeInsets.fromLTRB(
+        0,
+        widget.embedded ? 14 : 12,
+        0,
+        8,
+      ),
       child: Align(
         alignment: Alignment.centerLeft,
         child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: wide ? 420 : double.infinity),
+          constraints: BoxConstraints(
+            maxWidth: wide ? 420 : double.infinity,
+          ),
           child: Row(
             children: [
               Expanded(child: findButton),
-              const SizedBox(width: 10),
+              const SizedBox(width: 6),
+              _buildNotificationButton(),
+              const SizedBox(width: 4),
               _buildOptionsMenu(),
             ],
           ),
@@ -565,6 +668,7 @@ class _RidesScreenState extends State<RidesScreen> {
   Widget _buildFilterChips(int all, int active, int ended) {
     Widget chip(_RideFilter value, String label, int count) {
       final selected = _filter == value;
+
       return ChoiceChip(
         label: Text('$label · $count'),
         selected: selected,
@@ -577,15 +681,15 @@ class _RidesScreenState extends State<RidesScreen> {
         ),
         backgroundColor: Colors.white,
         selectedColor: _C.primary,
-        side: BorderSide(color: selected ? _C.primary : _C.border),
+        side: BorderSide(
+          color: selected ? _C.primary : _C.border,
+        ),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(30),
         ),
       );
     }
 
-    // Wrap instead of a horizontal list: wraps to a second line on tiny
-    // screens or large text instead of hiding chips off-screen.
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Wrap(
@@ -612,8 +716,11 @@ class _RidesScreenState extends State<RidesScreen> {
   }) {
     final statusColor = isActive ? _C.green : _C.grey;
     final isFull = maxMembers > 0 && members >= maxMembers;
-    final progress =
-    maxMembers > 0 ? (members / maxMembers).clamp(0.0, 1.0) : 0.0;
+
+    final progress = maxMembers > 0
+        ? (members / maxMembers).clamp(0.0, 1.0)
+        : 0.0;
+
     final role = isDriver ? 'Driver' : 'Passenger';
 
     return Semantics(
@@ -623,7 +730,7 @@ class _RidesScreenState extends State<RidesScreen> {
       child: Material(
         color: Colors.white,
         elevation: 0,
-        shadowColor: const Color(0xFF25376D).withValues(alpha: 0.12),
+        shadowColor: const Color(0xFF25376D).withOpacity(0.12),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: const BorderSide(color: _C.border),
@@ -731,13 +838,16 @@ class _RidesScreenState extends State<RidesScreen> {
                           ),
                           if (isFull && isActive) ...[
                             const SizedBox(width: 8),
-                            _pill(text: 'Full', color: _C.amber),
+                            _pill(
+                              text: 'Full',
+                              color: _C.amber,
+                            ),
                           ],
                           const Spacer(),
                           Text(
                             'Open',
                             style: TextStyle(
-                              color: _C.primary.withValues(alpha: 0.9),
+                              color: _C.primary.withOpacity(0.9),
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
                             ),
@@ -760,11 +870,18 @@ class _RidesScreenState extends State<RidesScreen> {
     );
   }
 
-  Widget _pill({required String text, required Color color, bool dot = false}) {
+  Widget _pill({
+    required String text,
+    required Color color,
+    bool dot = false,
+  }) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      padding: const EdgeInsets.symmetric(
+        horizontal: 10,
+        vertical: 5,
+      ),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.10),
+        color: color.withOpacity(0.10),
         borderRadius: BorderRadius.circular(30),
       ),
       child: Row(
@@ -774,7 +891,10 @@ class _RidesScreenState extends State<RidesScreen> {
             Container(
               width: 6,
               height: 6,
-              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+              decoration: BoxDecoration(
+                color: color,
+                shape: BoxShape.circle,
+              ),
             ),
             const SizedBox(width: 6),
           ],
@@ -866,7 +986,9 @@ class _RidesScreenState extends State<RidesScreen> {
           onPressed: () => setState(_loadStream),
           icon: const Icon(Icons.refresh_rounded),
           label: const Text('Retry'),
-          style: FilledButton.styleFrom(backgroundColor: _C.primary),
+          style: FilledButton.styleFrom(
+            backgroundColor: _C.primary,
+          ),
         ),
       ],
     );
@@ -882,27 +1004,35 @@ class _RidesScreenState extends State<RidesScreen> {
           onPressed: () => context.push('/find-rides'),
           icon: const Icon(Icons.search_rounded),
           label: const Text('Find a Ride'),
-          style: FilledButton.styleFrom(backgroundColor: _C.primary),
+          style: FilledButton.styleFrom(
+            backgroundColor: _C.primary,
+          ),
         ),
         OutlinedButton.icon(
           onPressed: () => context.push('/create-ride'),
           icon: const Icon(Icons.add_road),
           label: const Text('Create'),
-          style: OutlinedButton.styleFrom(foregroundColor: _C.primary),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: _C.primary,
+          ),
         ),
       ],
     );
   }
 
   Widget _buildFilterEmpty() {
-    final label = _filter == _RideFilter.active ? 'active' : 'ended';
+    final label =
+    _filter == _RideFilter.active ? 'active' : 'ended';
+
     return _stateView(
       icon: Icons.filter_list_off_rounded,
       title: 'No $label rides',
       message: 'Try a different filter to see your other rides.',
       actions: [
         TextButton(
-          onPressed: () => setState(() => _filter = _RideFilter.all),
+          onPressed: () {
+            setState(() => _filter = _RideFilter.all);
+          },
           child: const Text('Show all rides'),
         ),
       ],
@@ -915,8 +1045,6 @@ class _RidesScreenState extends State<RidesScreen> {
     required String message,
     List<Widget> actions = const [],
   }) {
-    // Lives inside SliverFillRemaining, so it scrolls with the page and
-    // stays centred even on short landscape screens.
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
@@ -932,7 +1060,11 @@ class _RidesScreenState extends State<RidesScreen> {
                   color: _C.tint,
                   borderRadius: BorderRadius.circular(28),
                 ),
-                child: Icon(icon, size: 42, color: const Color(0xFF5968D9)),
+                child: Icon(
+                  icon,
+                  size: 42,
+                  color: const Color(0xFF5968D9),
+                ),
               ),
               const SizedBox(height: 20),
               Text(
@@ -948,7 +1080,10 @@ class _RidesScreenState extends State<RidesScreen> {
               Text(
                 message,
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 13),
+                style: TextStyle(
+                  color: Colors.blueGrey.shade500,
+                  fontSize: 13,
+                ),
               ),
               if (actions.isNotEmpty) ...[
                 const SizedBox(height: 20),

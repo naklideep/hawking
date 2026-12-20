@@ -55,6 +55,7 @@ class _RideScreenState extends State<RideScreen>
   StreamSubscription? _locationSub;
   StreamSubscription? _chatSub;
   StreamSubscription? _requestsSub;
+  StreamSubscription? _attendanceSub;
 
   // Members / Chat tabs. Owned here so we know when the chat is on screen.
   late final TabController _tabs = TabController(length: 2, vsync: this);
@@ -82,6 +83,14 @@ class _RideScreenState extends State<RideScreen>
   bool _removed = false;
   bool _updatingAttendance = false;
 
+  // Own attendance status ('present' / 'absent' / 'unknown' / null).
+  // Used so a carried-over passenger does not share GPS until they confirm.
+  String? _myAttendance;
+  bool _attendanceLoaded = false;
+
+  // True once GPS sharing has been started for the current active session.
+  bool _sharingStarted = false;
+
   // Automatic destination completion.
   int _destinationArrivalReadings = 0;
   bool _isCompletingAtDestination = false;
@@ -97,8 +106,9 @@ class _RideScreenState extends State<RideScreen>
       .limit(100)
       .snapshots();
 
-  late final Stream<List<JoinRequestModel>> _requestsStream =
-  RideService().pendingRequests(widget.rideId, _user.uid).asBroadcastStream();
+  late final Stream<List<JoinRequestModel>> _requestsStream = RideService()
+      .pendingRequests(widget.rideId, _user.uid)
+      .asBroadcastStream();
 
   late final Stream<QuerySnapshot<Map<String, dynamic>>>
   _notificationsStream = _ride
@@ -131,7 +141,9 @@ class _RideScreenState extends State<RideScreen>
         setState(() => _unreadChat = 0);
       }
     });
+
     _watchChat();
+    _watchMyAttendance();
 
     _rideSub = _ride.snapshots().listen(
           (snapshot) {
@@ -148,7 +160,6 @@ class _RideScreenState extends State<RideScreen>
         }
 
         final newData = snapshot.data()!;
-        final wasActive = _data?['active'] == true;
         final wasMember = _memberIds.contains(_user.uid);
 
         final members = (newData['memberIds'] as List? ?? [])
@@ -194,10 +205,10 @@ class _RideScreenState extends State<RideScreen>
           return;
         }
 
-        if (!wasActive) {
-          _watchOtherLocations();
-          _shareLocation();
-        }
+        // Members can always SEE the others; publishing their own GPS may
+        // still wait for consent (see _startSharingIfAllowed).
+        if (_locationSub == null) _watchOtherLocations();
+        _startSharingIfAllowed();
       },
       onError: (error) {
         _show('Unable to load ride: $error');
@@ -208,6 +219,51 @@ class _RideScreenState extends State<RideScreen>
   // ---------------------------------------------------------------------------
   // LOGIC
   // ---------------------------------------------------------------------------
+
+  // WATCH OWN ATTENDANCE - gates GPS sharing for carried-over passengers.
+  void _watchMyAttendance() {
+    _attendanceSub = _attendanceRef(_user.uid).snapshots().listen(
+          (snapshot) {
+        if (!mounted) return;
+
+        final status = snapshot.data()?['status']?.toString();
+
+        setState(() {
+          _myAttendance = status;
+          _attendanceLoaded = true;
+        });
+
+        // Passenger just confirmed: start sharing now.
+        _startSharingIfAllowed();
+      },
+      onError: (_) {
+        // Not a member (rules deny the read) - nothing to gate.
+        if (!mounted) return;
+        setState(() => _attendanceLoaded = true);
+      },
+    );
+  }
+
+  // Starts GPS sharing once, if this user is allowed to share.
+  // Driver: always. Passenger: not while attendance is still 'unknown'.
+  void _startSharingIfAllowed() {
+    final data = _data;
+
+    if (data == null ||
+        data['active'] != true ||
+        !_memberIds.contains(_user.uid) ||
+        _sharingStarted) {
+      return;
+    }
+
+    if (!_isDriver) {
+      if (!_attendanceLoaded) return;
+      if (_myAttendance == 'unknown') return;
+    }
+
+    _sharingStarted = true;
+    _shareLocation();
+  }
 
   // WATCH ALL MEMBER LOCATIONS
   void _watchOtherLocations() {
@@ -370,6 +426,12 @@ class _RideScreenState extends State<RideScreen>
         driverId: _user.uid,
       );
 
+      // Trip summary lives inside this ride. A failure must not undo the
+      // completion, so it is best-effort.
+      RideService().writeSummary(widget.rideId).catchError((e) {
+        debugPrint('RIDE: summary failed: $e');
+      });
+
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
@@ -392,6 +454,8 @@ class _RideScreenState extends State<RideScreen>
 
     _locationSub?.cancel();
     _locationSub = null;
+
+    _sharingStarted = false;
 
     if (mounted) {
       setState(() {
@@ -485,26 +549,6 @@ class _RideScreenState extends State<RideScreen>
       },
       onError: (_) {},
     );
-  }
-
-  // Tells the approved passenger (shows in their bell inside this ride).
-  Future<void> _notifyApproved(JoinRequestModel request) async {
-    try {
-      // Adjust `userId` if your JoinRequestModel names this field differently.
-      final passengerId = (request as dynamic).userId?.toString();
-      if (passengerId == null || passengerId.isEmpty) return;
-
-      await _ride.collection('notifications').add({
-        'recipientId': passengerId,
-        'type': 'request_approved',
-        'message':
-        'You were approved to join "${_data?['title'] ?? 'this ride'}".',
-        'read': false,
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-    } catch (_) {
-      // Approval already succeeded; a missed notification must not undo it.
-    }
   }
 
   void _show(String message) {
@@ -621,7 +665,6 @@ class _RideScreenState extends State<RideScreen>
   Future<void> _approveRequest(JoinRequestModel request) async {
     try {
       await RideService().approveRequest(request, widget.rideId, _user.uid);
-      _notifyApproved(request);
 
       if (!mounted) return;
 
@@ -875,6 +918,11 @@ class _RideScreenState extends State<RideScreen>
 
     try {
       await RideService().endRide(widget.rideId);
+
+      // Best-effort trip summary.
+      RideService().writeSummary(widget.rideId).catchError((e) {
+        debugPrint('RIDE: summary failed: $e');
+      });
     } catch (error) {
       _show('Unable to end ride: $error');
     } finally {
@@ -891,14 +939,16 @@ class _RideScreenState extends State<RideScreen>
     _locationSub?.cancel();
     _chatSub?.cancel();
     _requestsSub?.cancel();
+    _attendanceSub?.cancel();
     _tabs.dispose();
     _messageController.dispose();
 
     super.dispose();
   }
-// ---------------------------------------------------------------------------
-// CREATE RETURN RIDE
-// ---------------------------------------------------------------------------
+
+  // ---------------------------------------------------------------------------
+  // CREATE RETURN RIDE (new ride, same group, fresh chat)
+  // ---------------------------------------------------------------------------
 
   void _createReturnRide() {
     if (!_isDriver || _data == null) return;
@@ -907,6 +957,11 @@ class _RideScreenState extends State<RideScreen>
 
     if (data['active'] == true || data['status'] != 'completed') {
       _show('Return ride is available after completing the ride.');
+      return;
+    }
+
+    if (data['nextRideId'] != null) {
+      _show('A follow-up ride already exists.');
       return;
     }
 
@@ -933,9 +988,85 @@ class _RideScreenState extends State<RideScreen>
         'pickup': originalEnd,
 
         'mode': 'reuse',
+
+        // Links the new ride to this one and offers to keep the passengers.
+        'previousRideId': widget.rideId,
+        'carryOverCount': _memberIds.where((id) => id != _user.uid).length,
       },
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // SUMMARY CARD (finished rides)
+  // ---------------------------------------------------------------------------
+
+  Widget _summaryCard(String? nextRideId) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return _LiveDoc(
+      ref: _ride.collection('summary').doc('main'),
+      builder: (context, snap) {
+        final s = snap.data?.data();
+        final canOpenNext =
+            nextRideId != null && _memberIds.contains(_user.uid);
+
+        if (s == null && !canOpenNext) return const SizedBox.shrink();
+
+        Widget stat(IconData icon, String text) => Padding(
+          padding: const EdgeInsets.only(right: 14, bottom: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: scheme.onSurfaceVariant),
+              const SizedBox(width: 4),
+              Text(text, style: const TextStyle(fontSize: 12.5)),
+            ],
+          ),
+        );
+
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+          color: scheme.surfaceContainerLow,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (s != null)
+                Wrap(
+                  children: [
+                    stat(Icons.route_outlined, '${s['distanceKm'] ?? 0} km'),
+                    if (s['durationMinutes'] != null)
+                      stat(
+                        Icons.timer_outlined,
+                        '${s['durationMinutes']} min',
+                      ),
+                    stat(
+                      Icons.check_circle_outline,
+                      '${s['presentCount'] ?? 0} present',
+                    ),
+                    stat(
+                      Icons.cancel_outlined,
+                      '${s['absentCount'] ?? 0} absent',
+                    ),
+                    stat(
+                      Icons.chat_bubble_outline,
+                      '${s['messageCount'] ?? 0} messages',
+                    ),
+                  ],
+                ),
+              if (canOpenNext)
+                TextButton.icon(
+                  onPressed: () => context.push('/ride/$nextRideId'),
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+                  label: const Text('Open next ride'),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // BUILD
   // ---------------------------------------------------------------------------
@@ -997,6 +1128,8 @@ class _RideScreenState extends State<RideScreen>
 
     final maxMembers = (data['maxMembers'] as num?)?.toInt() ?? 4;
 
+    final nextRideId = data['nextRideId']?.toString();
+
     final route = [
       for (final point in (data['route'] as List? ?? []))
         if (point is GeoPoint) toLatLng(point),
@@ -1051,6 +1184,10 @@ class _RideScreenState extends State<RideScreen>
 
     final isMember = members.contains(_user.uid);
     final busyWithMenuAction = _endingRide || _leavingRide;
+
+    // Carried-over passenger who has not confirmed yet.
+    final needsConfirmation =
+        active && isMember && !_isDriver && _myAttendance == 'unknown';
 
     final mapWidget = _mapView(
       route: route,
@@ -1173,9 +1310,9 @@ class _RideScreenState extends State<RideScreen>
                         ],
                       ),
 
-                      // Only the driver can create a return ride,
-                      // and only after automatic destination completion.
-                      if (isCompleted && _isDriver) ...[
+                      // Only the driver can create a return ride, only after
+                      // automatic destination completion, and only once.
+                      if (isCompleted && _isDriver && nextRideId == null) ...[
                         const SizedBox(height: 12),
                         SizedBox(
                           width: double.infinity,
@@ -1186,7 +1323,8 @@ class _RideScreenState extends State<RideScreen>
                             style: FilledButton.styleFrom(
                               backgroundColor: const Color(0xFF526FD1),
                               foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              padding:
+                              const EdgeInsets.symmetric(vertical: 12),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(12),
                               ),
@@ -1194,6 +1332,37 @@ class _RideScreenState extends State<RideScreen>
                           ),
                         ),
                       ],
+                    ],
+                  ),
+                ),
+
+              // Trip summary + link to the follow-up ride.
+              if (!active) _summaryCard(nextRideId),
+
+              // Carried-over passenger: confirm before sharing GPS.
+              if (needsConfirmation)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+                  color: scheme.tertiaryContainer.withValues(alpha: 0.6),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.how_to_reg_rounded, size: 20),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'You were added from the previous ride. '
+                              'Confirm to start sharing your location.',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: _updatingAttendance
+                            ? null
+                            : () => _setMyAttendance('present'),
+                        child: const Text("I'm coming"),
+                      ),
                     ],
                   ),
                 ),

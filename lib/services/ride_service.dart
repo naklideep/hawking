@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -52,8 +51,7 @@ class RideService {
     const maxPoints = 500;
 
     for (var i = 0; i < maxPoints; i++) {
-      final index =
-      (i * (route.length - 1) / (maxPoints - 1)).round();
+      final index = (i * (route.length - 1) / (maxPoints - 1)).round();
 
       sampled.add(toGeo(route[index]));
     }
@@ -77,17 +75,15 @@ class RideService {
             '?overview=full&geometries=geojson',
       );
 
-      final response = await http
-          .get(url)
-          .timeout(const Duration(seconds: 12));
+      final response =
+      await http.get(url).timeout(const Duration(seconds: 12));
 
       if (response.statusCode != 200) {
         debugPrint('OSRM HTTP error: ${response.statusCode}');
         return null;
       }
 
-      final result =
-      jsonDecode(response.body) as Map<String, dynamic>;
+      final result = jsonDecode(response.body) as Map<String, dynamic>;
 
       if (result['code'] != 'Ok') {
         debugPrint('OSRM route error: ${result['code']}');
@@ -98,8 +94,7 @@ class RideService {
 
       if (routes == null || routes.isEmpty) return null;
 
-      final coordinates =
-      routes.first['geometry']['coordinates'] as List;
+      final coordinates = routes.first['geometry']['coordinates'] as List;
 
       if (coordinates.isEmpty) return null;
 
@@ -120,8 +115,7 @@ class RideService {
       final sampled = <LatLng>[];
 
       for (var i = 0; i < 500; i++) {
-        final index =
-        (i * (points.length - 1) / 499).round();
+        final index = (i * (points.length - 1) / 499).round();
 
         sampled.add(points[index]);
       }
@@ -234,7 +228,7 @@ class RideService {
   }
 
   // ---------------------------------------------------------------------------
-  // DRIVER: CREATE RIDE
+  // DRIVER: CREATE RIDE (optionally as a follow-up of a finished ride)
   // ---------------------------------------------------------------------------
 
   Future<String> createRide(
@@ -246,13 +240,14 @@ class RideService {
         required String vehicleName,
         required String vehicleNumber,
         required int seats,
+        String? previousRideId,
+        bool carryOverMembers = false,
       }) async {
     if (uid.trim().isEmpty) {
       throw Exception('You must be logged in to create a ride.');
     }
 
-    if (vehicleName.trim().isEmpty ||
-        vehicleNumber.trim().isEmpty) {
+    if (vehicleName.trim().isEmpty || vehicleNumber.trim().isEmpty) {
       throw Exception('Please enter the vehicle details.');
     }
 
@@ -260,52 +255,102 @@ class RideService {
       throw Exception('Seats must be between 1 and 7.');
     }
 
-    debugPrint('RIDE: Saving ride immediately');
-
-    final fallbackRoute = [start, end];
-
-    final rideData = {
-      'title': title.trim().isEmpty ? 'My ride' : title.trim(),
-      'driverId': uid,
-      'memberIds': [uid],
-      'start': toGeo(start),
-      'end': toGeo(end),
-      'route': fallbackRoute.map(toGeo).toList(),
-      'active': true,
-      'seats': seats,
-      'maxMembers': seats + 1,
-      'pickup': toGeo(pickup),
-      'vehicleName': vehicleName.trim(),
-      'vehicleNumber': vehicleNumber.trim().toUpperCase(),
-      'createdAt': FieldValue.serverTimestamp(),
-    };
+    final newRef = rides.doc();
+    final cleanTitle = title.trim().isEmpty ? 'My ride' : title.trim();
 
     final stopwatch = Stopwatch()..start();
 
     try {
-      final doc = await rides.add(rideData);
+      await _firestore.runTransaction((tx) async {
+        var carried = <String>[];
+        String? groupId;
+
+        // All reads first.
+        if (previousRideId != null) {
+          final prevRef = rides.doc(previousRideId);
+          final prevSnap = await tx.get(prevRef);
+
+          if (!prevSnap.exists) {
+            throw Exception('Previous ride not found.');
+          }
+
+          final prev = prevSnap.data()!;
+
+          if (prev['driverId'] != uid) {
+            throw Exception('Only the driver can continue this ride.');
+          }
+
+          if (prev['active'] == true) {
+            throw Exception('Finish the previous ride first.');
+          }
+
+          if (prev['nextRideId'] != null) {
+            throw Exception('A follow-up ride already exists.');
+          }
+
+          groupId = (prev['groupId'] ?? prevRef.id).toString();
+
+          if (carryOverMembers) {
+            // memberIds already excludes people who left or were removed.
+            // Capped to the new ride's seat count.
+            carried = List<String>.from(prev['memberIds'] ?? [])
+                .where((id) => id != uid)
+                .toSet()
+                .take(seats)
+                .toList();
+          }
+
+          tx.update(prevRef, {'nextRideId': newRef.id});
+        }
+
+        // Writes.
+        tx.set(newRef, {
+          'title': cleanTitle,
+          'driverId': uid,
+          'memberIds': [uid, ...carried],
+          'start': toGeo(start),
+          'end': toGeo(end),
+          'route': [start, end].map(toGeo).toList(),
+          'active': true,
+          'seats': seats,
+          'maxMembers': seats + 1,
+          'pickup': toGeo(pickup),
+          'vehicleName': vehicleName.trim(),
+          'vehicleNumber': vehicleNumber.trim().toUpperCase(),
+          'createdAt': FieldValue.serverTimestamp(),
+          if (previousRideId != null) 'previousRideId': previousRideId,
+          if (groupId != null) 'groupId': groupId,
+        });
+
+        for (final id in carried) {
+          // 'unknown' so nobody is marked present for a trip they may skip.
+          tx.set(newRef.collection('attendance').doc(id), {
+            'status': 'unknown',
+            'updatedAt': FieldValue.serverTimestamp(),
+          });
+
+          tx.set(newRef.collection('notifications').doc(), {
+            'type': 'ride_continued',
+            'recipientId': id,
+            'senderId': uid,
+            'message': 'You were added to "$cleanTitle". '
+                'Mark yourself present, or leave if you are not coming.',
+            'read': false,
+            'createdAt': FieldValue.serverTimestamp(),
+          });
+        }
+      });
 
       stopwatch.stop();
-
       debugPrint(
-        'RIDE: Firestore save completed in '
-            '${stopwatch.elapsedMilliseconds} ms',
+        'RIDE: Created ${newRef.id} in ${stopwatch.elapsedMilliseconds} ms',
       );
 
-      debugPrint('RIDE: Created successfully: ${doc.id}');
+      unawaited(_updateRouteInBackground(newRef.id, start, end));
 
-      unawaited(
-        _updateRouteInBackground(doc.id, start, end),
-      );
-
-      return doc.id;
+      return newRef.id;
     } catch (e, stackTrace) {
       stopwatch.stop();
-
-      debugPrint(
-        'RIDE: Firestore save FAILED after '
-            '${stopwatch.elapsedMilliseconds} ms',
-      );
 
       debugPrint('RIDE ERROR: $e');
       debugPrint('RIDE STACK: $stackTrace');
@@ -359,6 +404,58 @@ class RideService {
   }
 
   // ---------------------------------------------------------------------------
+  // SUMMARY (call once the ride has finished; driver only)
+  // ---------------------------------------------------------------------------
+
+  Future<void> writeSummary(String rideId) async {
+    final ref = rides.doc(rideId);
+    final snap = await ref.get();
+    if (!snap.exists) return;
+
+    final d = snap.data()!;
+    if (d['active'] == true) return;
+
+    final attendance = await ref.collection('attendance').get();
+    final present =
+        attendance.docs.where((a) => a.data()['status'] == 'present').length;
+    final absent =
+        attendance.docs.where((a) => a.data()['status'] == 'absent').length;
+
+    final messageCount =
+        (await ref.collection('messages').count().get()).count ?? 0;
+
+    // Distance along the stored route.
+    const dist = Distance();
+    final pts = [
+      for (final p in (d['route'] as List? ?? []))
+        if (p is GeoPoint) toLatLng(p),
+    ];
+
+    var meters = 0.0;
+    for (var i = 1; i < pts.length; i++) {
+      meters += dist.as(LengthUnit.Meter, pts[i - 1], pts[i]);
+    }
+
+    final created = (d['createdAt'] as Timestamp?)?.toDate();
+    final ended =
+    ((d['completedAt'] ?? d['endedAt']) as Timestamp?)?.toDate();
+
+    await ref.collection('summary').doc('main').set({
+      'status': d['status'],
+      'completionReason': d['completionReason'],
+      'distanceKm': double.parse((meters / 1000).toStringAsFixed(1)),
+      'durationMinutes': (created != null && ended != null)
+          ? ended.difference(created).inMinutes
+          : null,
+      'memberCount': (d['memberIds'] as List?)?.length ?? 0,
+      'presentCount': present,
+      'absentCount': absent,
+      'messageCount': messageCount,
+      'generatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // PASSENGER: BROWSE RIDES AND SEND REQUESTS
   // ---------------------------------------------------------------------------
 
@@ -371,15 +468,13 @@ class RideService {
         final docs = snap.docs.toList();
 
         docs.sort((a, b) {
-          final at =
-              (a.data()['createdAt'] as Timestamp?)
-                  ?.millisecondsSinceEpoch ??
-                  0;
+          final at = (a.data()['createdAt'] as Timestamp?)
+              ?.millisecondsSinceEpoch ??
+              0;
 
-          final bt =
-              (b.data()['createdAt'] as Timestamp?)
-                  ?.millisecondsSinceEpoch ??
-                  0;
+          final bt = (b.data()['createdAt'] as Timestamp?)
+              ?.millisecondsSinceEpoch ??
+              0;
 
           return bt.compareTo(at);
         });
@@ -426,8 +521,7 @@ class RideService {
     final members = List<String>.from(ride['memberIds'] ?? []);
 
     final maxMembers =
-        (ride['maxMembers'] as num?)?.toInt() ??
-            defaultMaxMembers;
+        (ride['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
 
     if (members.contains(uid)) {
       throw Exception('You are already part of this ride.');
@@ -455,15 +549,13 @@ class RideService {
     }
 
     final existingData = existing.data()!;
-    final existingStatus =
-    (existingData['status'] ?? '').toString();
+    final existingStatus = (existingData['status'] ?? '').toString();
 
     if (existingStatus == 'pending') {
       throw Exception('You already sent a request for this ride.');
     }
 
-    if (existingStatus != 'rejected' &&
-        existingStatus != 'approved') {
+    if (existingStatus != 'rejected' && existingStatus != 'approved') {
       throw Exception('This request cannot be sent again.');
     }
 
@@ -501,8 +593,7 @@ class RideService {
           ownerId: (m['driverId'] ?? '').toString(),
           direction: 'request',
           createdAt:
-          (m['createdAt'] as Timestamp?)?.toDate() ??
-              DateTime.now(),
+          (m['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
         );
       }).toList();
 
@@ -543,8 +634,7 @@ class RideService {
       final members = List<String>.from(data['memberIds'] ?? []);
 
       final maxMembers =
-          (data['maxMembers'] as num?)?.toInt() ??
-              defaultMaxMembers;
+          (data['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
 
       if (!members.contains(request.userId)) {
         if (members.length >= maxMembers) {
