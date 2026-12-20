@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -932,6 +933,96 @@ class _RideScreenState extends State<RideScreen>
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // DEBUG TOOLS (visible in debug builds only, driver only)
+  // ---------------------------------------------------------------------------
+
+  void _debugToast(String message) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(message),
+      ),
+    );
+  }
+
+  // Pretends the destination was reached. Runs the same path as real GPS
+  // arrival: ride completed + summary written.
+  Future<void> _debugCompleteRide() async {
+    if (!_isDriver || _data?['active'] != true) {
+      _show('Ride is not active.');
+      return;
+    }
+
+    await _completeRideAtDestination();
+  }
+
+  // Re-creates the summary of a finished ride (to test the summary card).
+  Future<void> _debugRegenerateSummary() async {
+    if (!_isDriver || _data?['active'] == true) {
+      _show('Finish the ride first.');
+      return;
+    }
+
+    try {
+      await RideService().writeSummary(widget.rideId);
+      _debugToast('Summary regenerated.');
+    } catch (e) {
+      _show('Summary failed: $e');
+    }
+  }
+
+  // Sends "driver is near pickup" to every passenger.
+  Future<void> _debugPickupNearby() async {
+    if (!_isDriver || _data?['active'] != true) {
+      _show('Ride is not active.');
+      return;
+    }
+
+    final passengers = _memberIds.where((id) => id != _user.uid).toList();
+
+    if (passengers.isEmpty) {
+      _show('No passengers in this ride yet.');
+      return;
+    }
+
+    try {
+      for (final uid in passengers) {
+        await RideService().sendPickupNearby(
+          rideId: widget.rideId,
+          driverId: _user.uid,
+          passengerId: uid,
+          meters: 300,
+        );
+      }
+
+      _debugToast('Pickup-nearby sent to ${passengers.length} passenger(s).');
+    } catch (e) {
+      _show('Pickup notification failed: $e');
+    }
+  }
+
+  // Posts a test chat message.
+  Future<void> _debugTestMessage() async {
+    if (_data?['active'] != true) {
+      _show('Ride is not active.');
+      return;
+    }
+
+    try {
+      await _ride.collection('messages').add({
+        'senderId': _user.uid,
+        'name': _user.displayName,
+        'text': 'Test message ${DateTime.now().second}',
+        'sentAt': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      _show('Test message failed: $e');
+    }
+  }
+
   @override
   void dispose() {
     _rideSub?.cancel();
@@ -1068,6 +1159,82 @@ class _RideScreenState extends State<RideScreen>
   }
 
   // ---------------------------------------------------------------------------
+  // APP BAR MENU (End / Leave + debug tools)
+  // ---------------------------------------------------------------------------
+
+  Widget _appBarMenu(ColorScheme scheme, bool active) {
+    final showDebug = kDebugMode && _isDriver;
+
+    return PopupMenuButton<String>(
+      tooltip: 'More',
+      onSelected: (value) {
+        if (value == 'end') _endRide();
+        if (value == 'leave') _leaveRide();
+        if (value == 'dbg_complete') _debugCompleteRide();
+        if (value == 'dbg_summary') _debugRegenerateSummary();
+        if (value == 'dbg_pickup') _debugPickupNearby();
+        if (value == 'dbg_message') _debugTestMessage();
+      },
+      itemBuilder: (context) => [
+        if (active)
+          PopupMenuItem<String>(
+            value: _isDriver ? 'end' : 'leave',
+            child: Row(
+              children: [
+                Icon(
+                  _isDriver
+                      ? Icons.stop_circle_outlined
+                      : Icons.logout_rounded,
+                  color: scheme.error,
+                  size: 20,
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  _isDriver ? 'End ride' : 'Leave ride',
+                  style: TextStyle(color: scheme.error),
+                ),
+              ],
+            ),
+          ),
+        if (showDebug) ...[
+          if (active) const PopupMenuDivider(),
+          const PopupMenuItem<String>(
+            enabled: false,
+            height: 28,
+            child: Text(
+              'TEST TOOLS',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1,
+              ),
+            ),
+          ),
+          if (active) ...const [
+            PopupMenuItem<String>(
+              value: 'dbg_complete',
+              child: Text('Complete ride (simulate arrival)'),
+            ),
+            PopupMenuItem<String>(
+              value: 'dbg_pickup',
+              child: Text('Send "pickup nearby"'),
+            ),
+            PopupMenuItem<String>(
+              value: 'dbg_message',
+              child: Text('Send test chat message'),
+            ),
+          ],
+          if (!active)
+            const PopupMenuItem<String>(
+              value: 'dbg_summary',
+              child: Text('Regenerate summary'),
+            ),
+        ],
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // BUILD
   // ---------------------------------------------------------------------------
 
@@ -1185,6 +1352,10 @@ class _RideScreenState extends State<RideScreen>
     final isMember = members.contains(_user.uid);
     final busyWithMenuAction = _endingRide || _leavingRide;
 
+    // Menu shows for active rides, and (debug builds) for the driver of any
+    // ride so the test tools are reachable after completion too.
+    final showMenu = active || (kDebugMode && _isDriver);
+
     // Carried-over passenger who has not confirmed yet.
     final needsConfirmation =
         active && isMember && !_isDriver && _myAttendance == 'unknown';
@@ -1238,37 +1409,10 @@ class _RideScreenState extends State<RideScreen>
             if (isMember) _notificationBell(),
             // End / Leave live in an overflow menu so they can't be tapped
             // by accident. Both still ask for confirmation.
-            if (active)
+            if (showMenu)
               busyWithMenuAction
                   ? _appBarSpinner()
-                  : PopupMenuButton<String>(
-                tooltip: 'More',
-                onSelected: (value) {
-                  if (value == 'end') _endRide();
-                  if (value == 'leave') _leaveRide();
-                },
-                itemBuilder: (context) => [
-                  PopupMenuItem<String>(
-                    value: _isDriver ? 'end' : 'leave',
-                    child: Row(
-                      children: [
-                        Icon(
-                          _isDriver
-                              ? Icons.stop_circle_outlined
-                              : Icons.logout_rounded,
-                          color: scheme.error,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 12),
-                        Text(
-                          _isDriver ? 'End ride' : 'Leave ride',
-                          style: TextStyle(color: scheme.error),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
+                  : _appBarMenu(scheme, active),
           ],
         ),
         // Side insets matter in landscape (notches / rounded corners).
