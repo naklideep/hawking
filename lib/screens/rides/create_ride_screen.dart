@@ -133,6 +133,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
   String? _savedRouteId;
   bool _editingSavedRoute = false;
+  // Return ride support
+  String? _previousRideId;
+  bool _isReturnRide = false;
 
   // -------------------------------------------------------------------------
   // INITIAL DATA
@@ -171,6 +174,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
     _savedRouteId = data['savedRouteId']?.toString();
     _editingSavedRoute = data['mode'] == 'edit';
+
+// Return ride support
+    _previousRideId = data['previousRideId']?.toString();
+    _isReturnRide =
+        data['mode'] == 'reuse' && _previousRideId != null;
 
     _start = _parseLocation(data['start']);
     _end = _parseLocation(data['end']);
@@ -857,6 +865,10 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         vehicleName: details.vehicleName,
         vehicleNumber: details.vehicleNumber,
         seats: details.seats,
+
+        // Return ride support
+        previousRideId: _isReturnRide ? _previousRideId : null,
+        carryOverMembers: _isReturnRide,
       );
 
       if (!mounted) return;

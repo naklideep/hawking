@@ -63,14 +63,16 @@ class NotificationsScreen extends StatelessWidget {
                   ? 'Ride request approved'
                   : type == 'ride_request_rejected'
                   ? 'Ride request rejected'
+                  : type == 'ride_continued'
+                  ? 'Return ride created'
                   : 'Notification';
 
               final message =
                   data['message']?.toString() ?? '';
 
               final isRead = data['read'] == true;
-              final isApproved =
-                  type == 'ride_request_approved';
+              final isApproved = type == 'ride_request_approved';
+              final isContinued = type == 'ride_continued';
 
               return Material(
                 color: isRead ? Colors.white : const Color(0xFFEEF0FF),
@@ -114,16 +116,22 @@ class NotificationsScreen extends StatelessWidget {
                           width: 46,
                           height: 46,
                           decoration: BoxDecoration(
-                            color: isApproved
+                            color: isContinued
+                                ? Colors.blue.withOpacity(0.12)
+                                : isApproved
                                 ? Colors.green.withOpacity(0.12)
                                 : Colors.red.withOpacity(0.12),
                             borderRadius: BorderRadius.circular(14),
                           ),
                           child: Icon(
-                            isApproved
+                            isContinued
+                                ? Icons.repeat_rounded
+                                : isApproved
                                 ? Icons.check_circle_outline_rounded
                                 : Icons.cancel_outlined,
-                            color: isApproved
+                            color: isContinued
+                                ? Colors.blue
+                                : isApproved
                                 ? Colors.green
                                 : Colors.redAccent,
                           ),

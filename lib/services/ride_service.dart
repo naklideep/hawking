@@ -280,8 +280,8 @@ class RideService {
             throw Exception('Only the driver can continue this ride.');
           }
 
-          if (prev['active'] == true) {
-            throw Exception('Finish the previous ride first.');
+          if (prev['active'] == true || prev['status'] != 'completed') {
+            throw Exception('Only completed rides can have a return ride.');
           }
 
           if (prev['nextRideId'] != null) {
@@ -291,13 +291,17 @@ class RideService {
           groupId = (prev['groupId'] ?? prevRef.id).toString();
 
           if (carryOverMembers) {
-            // memberIds already excludes people who left or were removed.
-            // Capped to the new ride's seat count.
             carried = List<String>.from(prev['memberIds'] ?? [])
                 .where((id) => id != uid)
                 .toSet()
-                .take(seats)
                 .toList();
+
+            if (carried.length > seats) {
+              throw Exception(
+                'Your previous ride has ${carried.length} passengers. '
+                    'Please provide at least ${carried.length} passenger seats.',
+              );
+            }
           }
 
           tx.update(prevRef, {'nextRideId': newRef.id});
@@ -329,15 +333,24 @@ class RideService {
             'updatedAt': FieldValue.serverTimestamp(),
           });
 
-          tx.set(newRef.collection('notifications').doc(), {
-            'type': 'ride_continued',
-            'recipientId': id,
-            'senderId': uid,
-            'message': 'You were added to "$cleanTitle". '
-                'Mark yourself present, or leave if you are not coming.',
-            'read': false,
-            'createdAt': FieldValue.serverTimestamp(),
-          });
+          tx.set(
+            _firestore
+                .collection('users')
+                .doc(id)
+                .collection('notifications')
+                .doc(),
+            {
+              'type': 'ride_continued',
+              'recipientId': id,
+              'senderId': uid,
+              'rideId': newRef.id,
+              'rideTitle': cleanTitle,
+              'message': 'You were added to "$cleanTitle". '
+                  'Mark yourself present, or leave if you are not coming.',
+              'read': false,
+              'createdAt': FieldValue.serverTimestamp(),
+            },
+          );
         }
       });
 
@@ -603,6 +616,7 @@ class RideService {
     });
   }
 
+
   Future<void> approveRequest(
       JoinRequestModel request,
       String rideId,
@@ -610,9 +624,14 @@ class RideService {
       ) async {
     final rideRef = rides.doc(rideId);
     final requestRef = joinRequests.doc(request.id);
-
     final attendanceRef =
     rideRef.collection('attendance').doc(request.userId);
+
+    final notificationRef = _firestore
+        .collection('users')
+        .doc(request.userId)
+        .collection('notifications')
+        .doc();
 
     await _firestore.runTransaction((tx) async {
       final snap = await tx.get(rideRef);
@@ -632,7 +651,6 @@ class RideService {
       }
 
       final members = List<String>.from(data['memberIds'] ?? []);
-
       final maxMembers =
           (data['maxMembers'] as num?)?.toInt() ?? defaultMaxMembers;
 
@@ -655,16 +673,67 @@ class RideService {
         'status': 'approved',
         'respondedAt': FieldValue.serverTimestamp(),
       });
+
+      tx.set(notificationRef, {
+        'type': 'ride_request_approved',
+        'recipientId': request.userId,
+        'senderId': driverId,
+        'rideId': rideId,
+        'requestId': request.id,
+        'rideTitle': request.targetName,
+        'message': 'Your request to join "${request.targetName}" has been accepted.',
+        'read': false,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
     });
   }
+
 
   Future<void> rejectRequest(
       JoinRequestModel request,
       String driverId,
-      ) {
-    return joinRequests.doc(request.id).update({
-      'status': 'rejected',
-      'respondedAt': FieldValue.serverTimestamp(),
+      ) async {
+    final requestRef = joinRequests.doc(request.id);
+
+    final notificationRef = _firestore
+        .collection('users')
+        .doc(request.userId)
+        .collection('notifications')
+        .doc();
+
+    await _firestore.runTransaction((tx) async {
+      final requestSnap = await tx.get(requestRef);
+
+      if (!requestSnap.exists) {
+        throw Exception('This ride request does not exist.');
+      }
+
+      final requestData = requestSnap.data()!;
+
+      if (requestData['driverId'] != driverId) {
+        throw Exception('Only the driver can reject requests.');
+      }
+
+      if (requestData['status'] != 'pending') {
+        throw Exception('This request has already been handled.');
+      }
+
+      tx.update(requestRef, {
+        'status': 'rejected',
+        'respondedAt': FieldValue.serverTimestamp(),
+      });
+
+      tx.set(notificationRef, {
+        'type': 'ride_request_rejected',
+        'recipientId': request.userId,
+        'senderId': driverId,
+        'rideId': requestData['rideId'],
+        'requestId': request.id,
+        'rideTitle': requestData['rideTitle'] ?? request.targetName,
+        'message': 'Your request to join "${requestData['rideTitle'] ?? request.targetName}" was rejected.',
+        'read': false,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
     });
   }
 
