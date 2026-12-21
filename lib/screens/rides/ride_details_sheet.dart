@@ -217,4 +217,4 @@ class _RideDetailsSheetState extends State<_RideDetailsSheet> {
       ),
     );
   }
-}
+}                                                                               
