@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -29,6 +31,8 @@ Future<RideDetails?> collectRideDetails(
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
+    // Keeps the sheet a sensible width on tablets and web.
+    constraints: const BoxConstraints(maxWidth: 560),
     builder: (_) => _RideDetailsSheet(pickup: pickup),
   );
 }
@@ -46,18 +50,43 @@ class _RideDetailsSheetState extends State<_RideDetailsSheet> {
   final _formKey = GlobalKey<FormState>();
   final _vehicleName = TextEditingController();
   final _vehicleNumber = TextEditingController();
+  final _nameFocus = FocusNode();
+  final _numberFocus = FocusNode();
 
   int _seats = 3;
+
+  // Stops a double tap on Continue from popping twice. The second pop would
+  // close the Create Ride screen behind this sheet.
+  bool _done = false;
 
   @override
   void dispose() {
     _vehicleName.dispose();
     _vehicleNumber.dispose();
+    _nameFocus.dispose();
+    _numberFocus.dispose();
     super.dispose();
   }
 
   void _submit() {
-    if (!_formKey.currentState!.validate()) return;
+    if (_done) return;
+
+    final valid = _formKey.currentState!.validate();
+
+    if (!valid) {
+      // The error text can be scrolled out of view, so jump to the first
+      // invalid field. Focusing it also scrolls it into view. Without this,
+      // Continue looks dead because nothing visible happens.
+      if (_vehicleName.text.trim().isEmpty) {
+        _nameFocus.requestFocus();
+      } else {
+        _numberFocus.requestFocus();
+      }
+      return;
+    }
+
+    _done = true;
+    FocusScope.of(context).unfocus();
 
     Navigator.of(context).pop(
       RideDetails(
@@ -72,15 +101,18 @@ class _RideDetailsSheetState extends State<_RideDetailsSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final media = MediaQuery.of(context);
+
+    // Keyboard height when it is open, otherwise the system navigation bar
+    // inset. Without the second value the Continue button can sit under the
+    // gesture / navigation bar and taps never reach it.
+    final bottomInset =
+    math.max(media.viewInsets.bottom, media.padding.bottom);
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(
-        20,
-        0,
-        20,
-        MediaQuery.of(context).viewInsets.bottom + 20,
-      ),
+      padding: EdgeInsets.fromLTRB(20, 0, 20, bottomInset + 16),
       child: SingleChildScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         child: Form(
           key: _formKey,
           child: Column(
@@ -101,32 +133,46 @@ class _RideDetailsSheetState extends State<_RideDetailsSheet> {
               const SizedBox(height: 16),
               TextFormField(
                 controller: _vehicleName,
+                focusNode: _nameFocus,
                 textCapitalization: TextCapitalization.words,
+                textInputAction: TextInputAction.next,
+                autovalidateMode: AutovalidateMode.onUserInteraction,
                 maxLength: 60,
+                scrollPadding: const EdgeInsets.only(bottom: 120),
+                onFieldSubmitted: (_) => _numberFocus.requestFocus(),
                 decoration: const InputDecoration(
                   labelText: 'Vehicle (e.g. Swift Dzire, white)',
                   prefixIcon: Icon(Icons.directions_car_rounded),
                   border: OutlineInputBorder(),
+                  // Hides the 0/60 counter so the form stays short.
+                  counterText: '',
                 ),
                 validator: (v) => (v == null || v.trim().isEmpty)
                     ? 'Enter the vehicle name'
                     : null,
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 14),
               TextFormField(
                 controller: _vehicleNumber,
+                focusNode: _numberFocus,
                 textCapitalization: TextCapitalization.characters,
+                textInputAction: TextInputAction.done,
+                autovalidateMode: AutovalidateMode.onUserInteraction,
                 maxLength: 20,
+                scrollPadding: const EdgeInsets.only(bottom: 120),
+                // Done on the keyboard submits the form.
+                onFieldSubmitted: (_) => _submit(),
                 decoration: const InputDecoration(
                   labelText: 'Vehicle number (e.g. GJ 05 AB 1234)',
                   prefixIcon: Icon(Icons.pin_rounded),
                   border: OutlineInputBorder(),
+                  counterText: '',
                 ),
                 validator: (v) => (v == null || v.trim().isEmpty)
                     ? 'Enter the vehicle number'
                     : null,
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 16),
               Text(
                 'Seats available for passengers',
                 style: Theme.of(context).textTheme.titleSmall,
