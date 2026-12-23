@@ -1004,6 +1004,38 @@ class _RideScreenState extends State<RideScreen>
     }
   }
 
+  // Sends a test "driver reached pickup" notification to every passenger.
+  Future<void> _debugPickupArrived() async {
+    if (!_isDriver || _data?['active'] != true) {
+      _show('Ride is not active.');
+      return;
+    }
+
+    final passengers = _memberIds.where((id) => id != _user.uid).toList();
+
+    if (passengers.isEmpty) {
+      _show('No passengers in this ride yet.');
+      return;
+    }
+
+    try {
+      for (final uid in passengers) {
+        await RideService().sendPickupArrived(
+          rideId: widget.rideId,
+          driverId: _user.uid,
+          passengerId: uid,
+        );
+      }
+
+      _debugToast(
+        'Driver reached pickup notification sent to ${passengers.length} passenger(s).',
+      );
+    } catch (e) {
+      _show('Pickup arrival notification failed: $e');
+    }
+  }
+
+
   // Posts a test chat message.
   Future<void> _debugTestMessage() async {
     if (_data?['active'] != true) {
@@ -1173,7 +1205,9 @@ class _RideScreenState extends State<RideScreen>
         if (value == 'dbg_complete') _debugCompleteRide();
         if (value == 'dbg_summary') _debugRegenerateSummary();
         if (value == 'dbg_pickup') _debugPickupNearby();
+        if (value == 'dbg_pickup_arrived') _debugPickupArrived();
         if (value == 'dbg_message') _debugTestMessage();
+
       },
       itemBuilder: (context) => [
         if (active)
@@ -1218,6 +1252,10 @@ class _RideScreenState extends State<RideScreen>
             PopupMenuItem<String>(
               value: 'dbg_pickup',
               child: Text('Send "pickup nearby"'),
+            ),
+            PopupMenuItem<String>(
+              value: 'dbg_pickup_arrived',
+              child: Text('Test "driver reached pickup"'),
             ),
             PopupMenuItem<String>(
               value: 'dbg_message',
