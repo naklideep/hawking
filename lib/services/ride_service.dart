@@ -510,6 +510,8 @@ class RideService {
     });
   }
 
+  /// A passenger can request any number of times: whenever the previous
+  /// request was approved or rejected and they are not currently a member.
   Future<void> sendRideRequest({
     required String rideId,
     required String uid,
@@ -544,13 +546,14 @@ class RideService {
       throw Exception('Sorry, this ride is full.');
     }
 
+    final rideTitle = (ride['title'] ?? 'Ride').toString();
     final ref = joinRequests.doc(_requestId(rideId, uid));
     final existing = await ref.get();
 
     if (!existing.exists) {
       await ref.set({
         'rideId': rideId,
-        'rideTitle': (ride['title'] ?? 'Ride').toString(),
+        'rideTitle': rideTitle,
         'driverId': (ride['driverId'] ?? '').toString(),
         'requesterId': uid,
         'requesterName': name,
@@ -574,7 +577,10 @@ class RideService {
 
     await ref.update({
       'status': 'pending',
+      'requesterName': name,
+      'rideTitle': rideTitle,
       'createdAt': FieldValue.serverTimestamp(),
+      'respondedAt': FieldValue.delete(),
     });
   }
 
@@ -634,10 +640,16 @@ class RideService {
         .doc();
 
     await _firestore.runTransaction((tx) async {
+      // All reads before any write.
       final snap = await tx.get(rideRef);
+      final requestSnap = await tx.get(requestRef);
 
       if (!snap.exists) {
         throw Exception('This ride does not exist.');
+      }
+
+      if (requestSnap.data()?['status'] != 'pending') {
+        throw Exception('This request has already been handled.');
       }
 
       final data = snap.data()!;
