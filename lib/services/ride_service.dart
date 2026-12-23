@@ -510,6 +510,8 @@ class RideService {
     });
   }
 
+  /// A passenger can request any number of times: whenever the previous
+  /// request was approved or rejected and they are not currently a member.
   Future<void> sendRideRequest({
     required String rideId,
     required String uid,
@@ -543,15 +545,22 @@ class RideService {
       throw Exception('Sorry, this ride is full.');
     }
 
+    final driverId = (ride['driverId'] ?? '').toString();
+    final rideTitle = (ride['title'] ?? 'Ride').toString();
     final ref = joinRequests.doc(_requestId(rideId, uid));
     final existing = await ref.get();
 
-    if (existing.exists && existing.data()!['status'] == 'pending') {
-      throw Exception('You already sent a request for this ride.');
-    }
+    if (existing.exists) {
+      final status = (existing.data()!['status'] ?? '').toString();
 
-    final driverId = (ride['driverId'] ?? '').toString();
-    final rideTitle = (ride['title'] ?? 'Ride').toString();
+      if (status == 'pending') {
+        throw Exception('You already sent a request for this ride.');
+      }
+
+      if (status != 'rejected' && status != 'approved') {
+        throw Exception('This request cannot be sent again.');
+      }
+    }
 
     // The request and the driver's notification are saved together.
     final batch = _firestore.batch();
@@ -643,7 +652,7 @@ class RideService {
     final notificationRef = _userNotifications(request.userId).doc();
 
     await _firestore.runTransaction((tx) async {
-      // All reads first.
+      // All reads before any write.
       final snap = await tx.get(rideRef);
       final requestSnap = await tx.get(requestRef);
 

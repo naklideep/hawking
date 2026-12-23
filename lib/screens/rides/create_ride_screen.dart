@@ -87,6 +87,13 @@ class _SaveRouteDialogState extends State<SaveRouteDialog> {
 
 enum _RideField { start, destination, pickup }
 
+// Breakpoint where the panel and the map sit side by side.
+const double _wideBreakpoint = 720;
+
+// Minimum height for the side-by-side layout. A phone in landscape is wide
+// but short, so it falls back to the stacked layout instead.
+const double _wideMinHeight = 400;
+
 // ---------------------------------------------------------------------------
 // CREATE RIDE SCREEN
 // ---------------------------------------------------------------------------
@@ -123,7 +130,16 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
   List<LatLng> _routePoints = [];
 
+  // True while ANY save is running (route save or ride creation).
   bool _saving = false;
+
+  // True only while the ride itself is being created. Drives the Create Ride
+  // button spinner so Save Route does not make it look like a ride is created.
+  bool _creating = false;
+
+  // Guards against a double tap opening two detail sheets.
+  bool _detailsOpen = false;
+
   bool _gettingLocation = false;
   bool _searching = false;
 
@@ -136,6 +152,15 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   // Return ride support
   String? _previousRideId;
   bool _isReturnRide = false;
+  int _carryOverCount = 0;
+
+
+  // Keeps the map (zoom, position) alive when the layout switches between
+  // narrow and wide (rotation, window resize).
+  final GlobalKey _mapKey = GlobalKey();
+
+  // Set during build; used by fitCamera so routes land above the panel.
+  EdgeInsets _mapPadding = const EdgeInsets.all(70);
 
   // -------------------------------------------------------------------------
   // INITIAL DATA
@@ -198,6 +223,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             data['title']?.toString() ??
             '';
 
+    _previousRideId = data['previousRideId']?.toString();
+    _carryOverCount = (data['carryOverCount'] as num?)?.toInt() ?? 0;
+
     if (_start != null && _end != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -222,7 +250,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       _mapController.fitCamera(
         CameraFit.bounds(
           bounds: LatLngBounds.fromPoints(points),
-          padding: const EdgeInsets.all(70),
+          padding: _mapPadding,
         ),
       );
     } catch (e) {
@@ -462,6 +490,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
+      // Keeps the sheet a sensible width on tablets and web.
+      constraints: const BoxConstraints(maxWidth: 560),
       builder: (sheetContext) {
         return Container(
           constraints: BoxConstraints(
@@ -511,8 +541,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                     shrinkWrap: true,
                     padding: const EdgeInsets.all(16),
                     itemCount: results.length,
-                    separatorBuilder: (_, __) =>
-                    const SizedBox(height: 8),
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final item = results[index];
 
@@ -596,15 +625,13 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     setState(() => _gettingLocation = true);
 
     try {
-      final serviceEnabled =
-      await Geolocator.isLocationServiceEnabled();
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
 
       if (!serviceEnabled) {
         throw Exception('Please enable location services.');
       }
 
-      LocationPermission permission =
-      await Geolocator.checkPermission();
+      LocationPermission permission = await Geolocator.checkPermission();
 
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -707,6 +734,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   // -------------------------------------------------------------------------
 
   Future<void> _saveCurrentRoute() async {
+    if (_saving) return;
+
     if (!_allSelected) {
       _showMessage('Please select all three locations first.');
       return;
@@ -825,6 +854,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   // -------------------------------------------------------------------------
 
   Future<void> _createRide() async {
+    // Blocks double taps and taps while a route is being saved.
+    if (_saving || _detailsOpen) return;
+
     if (!_allSelected) {
       _showMessage(
         'Please select the start point, destination and pickup point.',
@@ -844,14 +876,41 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       return;
     }
 
+    _detailsOpen = true;
+
     final details = await collectRideDetails(
       context,
       pickup: _pickup!,
     );
 
+    // Return ride with passengers from the previous ride: ask once.
+    // Dismissing the dialog cancels creation.
+    var carryOver = false;
+
+    if (details != null &&
+        mounted &&
+        _previousRideId != null &&
+        _carryOverCount > 0) {
+      final choice = await _askKeepPassengers(
+        math.min(_carryOverCount, details.seats),
+      );
+
+      if (choice == null) {
+        _detailsOpen = false;
+        return;
+      }
+
+      carryOver = choice;
+    }
+
+    _detailsOpen = false;
+
     if (details == null || !mounted) return;
 
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _creating = true;
+    });
 
     try {
       final rideId = await _rideService.createRide(
@@ -866,9 +925,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         vehicleNumber: details.vehicleNumber,
         seats: details.seats,
 
-        // Return ride support
-        previousRideId: _isReturnRide ? _previousRideId : null,
-        carryOverMembers: _isReturnRide,
+      previousRideId: _isReturnRide ? _previousRideId : null,
+carryOverMembers: _isReturnRide && carryOver,       
       );
 
       if (!mounted) return;
@@ -885,7 +943,10 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
       );
     } finally {
       if (mounted) {
-        setState(() => _saving = false);
+        setState(() {
+          _saving = false;
+          _creating = false;
+        });
       }
     }
   }
@@ -893,6 +954,42 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   // -------------------------------------------------------------------------
   // MESSAGES
   // -------------------------------------------------------------------------
+
+  // true = keep passengers, false = start empty, null = cancelled.
+  Future<bool?> _askKeepPassengers(int count) {
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          icon: const Icon(Icons.group_rounded),
+          title: const Text('Keep your passengers?'),
+          content: Text(
+            count == _carryOverCount
+                ? '$count passenger${count == 1 ? '' : 's'} from the '
+                'previous ride can be added to this one. They will need to '
+                'confirm before sharing their location.'
+                : 'Your new ride has room for $count of the '
+                '$_carryOverCount passengers from the previous ride. '
+                'They will need to confirm before sharing their location.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Start empty'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text('Keep $count'),
+            ),
+          ],
+        );
+      },
+    );
+  }
 
   void _showMessage(String message, {bool long = false}) {
     if (!mounted) return;
@@ -919,7 +1016,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
 
     return Marker(
       point: _pointOf(field)!,
-      width: 100,
+      width: 130, // wide enough for "DESTINATION" at larger text sizes
       height: 78,
       alignment: Alignment.topCenter,
       child: Column(
@@ -942,9 +1039,11 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             ),
             child: Text(
               _markerLabelOf(field),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 color: Colors.white,
-                fontSize: 10,
+                fontSize: 11.5,
                 fontWeight: FontWeight.w800,
               ),
             ),
@@ -1008,9 +1107,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
           decoration: BoxDecoration(
             color: color.withValues(alpha: isTarget ? 0.25 : 0.10),
             borderRadius: BorderRadius.circular(12),
-            border: isTarget
-                ? Border.all(color: color, width: 1.5)
-                : null,
+            border: isTarget ? Border.all(color: color, width: 1.5) : null,
           ),
           child: Icon(_iconOf(field), color: color, size: 20),
         ),
@@ -1020,18 +1117,21 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
             controller: controller,
             enabled: !_saving,
             textInputAction: TextInputAction.search,
+            // Keeps the focused field visible inside the scroll area when the
+            // keyboard is open.
+            scrollPadding: const EdgeInsets.only(bottom: 40),
             onTap: () => setState(() => _target = field),
             onSubmitted: (value) => _searchPlace(value, field),
             style: const TextStyle(
               color: Color(0xFF26334D),
-              fontSize: 13,
+              fontSize: 15,
               fontWeight: FontWeight.w600,
             ),
             decoration: InputDecoration(
               hintText: 'Search ${_nameOf(field)}',
               hintStyle: const TextStyle(
                 color: Color(0xFF9AA4B8),
-                fontSize: 13,
+                fontSize: 15,
                 fontWeight: FontWeight.w500,
               ),
               border: InputBorder.none,
@@ -1059,9 +1159,8 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         else
           IconButton(
             visualDensity: VisualDensity.compact,
-            onPressed: _saving
-                ? null
-                : () => _searchPlace(controller.text, field),
+            onPressed:
+            _saving ? null : () => _searchPlace(controller.text, field),
             icon: const Icon(
               Icons.search_rounded,
               color: Color(0xFF5577D9),
@@ -1079,7 +1178,7 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
         children: [
           SizedBox(
             width: 1.5,
-            height: 14,
+            height: 10,
           ),
         ],
       ),
@@ -1105,188 +1204,272 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
     }
   }
 
-  Widget _locationPanel() {
-    return _glassPanel(
-      padding: const EdgeInsets.fromLTRB(16, 15, 16, 16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'Your ride',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                    color: Color(0xFF26334D),
-                  ),
+  // Tells the user exactly why Create Ride is disabled.
+  String _missingText() {
+    final missing = <String>[
+      if (_start == null) 'start point',
+      if (_end == null) 'destination',
+      if (_pickup == null) 'pickup point',
+    ];
+
+    if (missing.isEmpty) return '';
+    return 'Still needed: ${missing.join(', ')}';
+  }
+
+  // Extra vertical room around each location row.
+  Widget _roomy(Widget child) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: child,
+    );
+  }
+
+  void _resetAll() {
+    setState(() {
+      _start = null;
+      _end = null;
+      _pickup = null;
+      _target = null;
+      _routePoints = [];
+      _routeDebounce?.cancel();
+      _startController.clear();
+      _destinationController.clear();
+      _pickupController.clear();
+      _titleController.clear();
+      _savedRouteId = null;
+      _editingSavedRoute = false;
+    });
+  }
+
+  // Compact panel: everything visible at once, no scrolling and no
+  // collapsing. Save Route and Create Ride share one row.
+  // [compact] is used when space is tight (keyboard open, short screens): the
+  // same widgets, just smaller gaps and buttons, so focus is never lost.
+  Widget _locationPanel({required bool compact}) {
+    final top = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Your ride',
+                style: TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF26334D),
                 ),
               ),
-              if (_allSelected)
-                const Text(
+            ),
+            if (_allSelected)
+              const Padding(
+                padding: EdgeInsets.only(right: 4),
+                child: Text(
                   'READY',
                   style: TextStyle(
                     color: Color(0xFF22A477),
-                    fontSize: 10,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w900,
                     letterSpacing: 1,
                   ),
                 ),
-            ],
-          ),
-          const SizedBox(height: 13),
-          _locationField(_RideField.start),
-          _connector(),
-          _locationField(_RideField.destination),
-          _connector(),
-          _locationField(_RideField.pickup),
-          const SizedBox(height: 10),
-          const Divider(height: 1, color: Color(0xFFE9ECF3)),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              const Icon(
-                Icons.edit_road_rounded,
-                color: Color(0xFF7188C8),
-                size: 18,
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  _statusText(),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Color(0xFF7E8AA3),
-                    fontWeight: FontWeight.w600,
-                  ),
+            TextButton(
+              onPressed: _saving ? null : _resetAll,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                minimumSize: const Size(0, 40),
+              ),
+              child: const Text(
+                'Reset',
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 14,
                 ),
-              ),
-              TextButton(
-                onPressed: _saving
-                    ? null
-                    : () {
-                  setState(() {
-                    _start = null;
-                    _end = null;
-                    _pickup = null;
-                    _target = null;
-                    _routePoints = [];
-                    _routeDebounce?.cancel();
-                    _startController.clear();
-                    _destinationController.clear();
-                    _pickupController.clear();
-                    _titleController.clear();
-                    _savedRouteId = null;
-                    _editingSavedRoute = false;
-                  });
-                },
-                child: const Text(
-                  'Reset',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          TextField(
-            controller: _titleController,
-            enabled: !_saving,
-            textCapitalization: TextCapitalization.sentences,
-            decoration: InputDecoration(
-              hintText: 'Ride name (e.g. Surat to Bardoli)',
-              prefixIcon: const Icon(
-                Icons.drive_file_rename_outline_rounded,
-                size: 20,
-              ),
-              filled: true,
-              fillColor: const Color(0xFFF1F4FA),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(15),
-                borderSide: BorderSide.none,
-              ),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 14,
-                vertical: 13,
               ),
             ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        _roomy(_locationField(_RideField.start)),
+        _connector(),
+        _roomy(_locationField(_RideField.destination)),
+        _connector(),
+        _roomy(_locationField(_RideField.pickup)),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _titleController,
+          enabled: !_saving,
+          textCapitalization: TextCapitalization.sentences,
+          scrollPadding: const EdgeInsets.only(bottom: 40),
+          style: const TextStyle(fontSize: 15.5),
+          decoration: InputDecoration(
+            hintText: 'Ride name (e.g. Surat to Bardoli)',
+            prefixIcon: const Icon(
+              Icons.drive_file_rename_outline_rounded,
+              size: 20,
+            ),
+            filled: true,
+            fillColor: const Color(0xFFF1F4FA),
+            isDense: true,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(15),
+              borderSide: BorderSide.none,
+            ),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 17,
+            ),
           ),
+        ),
+      ],
+    );
+
+    // Save Route + Create Ride (+ hint).
+    final footer = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(height: compact ? 8 : 18),
+        Row(
+          children: [
+            // SAVE / UPDATE ROUTE
+            Expanded(
+              flex: 2,
+              child: SizedBox(
+                height: compact ? 48 : 56,
+                child: OutlinedButton.icon(
+                  onPressed:
+                  !_allSelected || _saving ? null : _saveCurrentRoute,
+                  icon: (_saving && !_creating)
+                      ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                      : Icon(
+                    _editingSavedRoute
+                        ? Icons.bookmark_added_rounded
+                        : Icons.bookmark_add_outlined,
+                    size: 20,
+                  ),
+                  label: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      _editingSavedRoute ? 'Update route' : 'Save route',
+                      maxLines: 1,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                      ),
+                    ),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF526FD1),
+                    side: const BorderSide(color: Color(0xFF526FD1)),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+
+            // CREATE RIDE
+            Expanded(
+              flex: 3,
+              child: SizedBox(
+                height: compact ? 48 : 56,
+                child: FilledButton.icon(
+                  onPressed: !_allSelected || _saving ? null : _createRide,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF526FD1),
+                    disabledBackgroundColor: const Color(0xFFD5DCEC),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                    elevation: 0,
+                  ),
+                  icon: _creating
+                      ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                      : const Icon(Icons.add_road_rounded, size: 20),
+                  label: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      _creating ? 'Creating ride...' : 'Create Ride',
+                      maxLines: 1,
+                      style: const TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+
+        // Explains why Create Ride is disabled.
+        if (!_allSelected && !compact) ...[
           const SizedBox(height: 12),
-
-          // SAVE / UPDATE ROUTE BUTTON
-          SizedBox(
-            width: double.infinity,
-            height: 46,
-            child: OutlinedButton.icon(
-              onPressed: !_allSelected || _saving
-                  ? null
-                  : _saveCurrentRoute,
-              icon: Icon(
-                _editingSavedRoute
-                    ? Icons.bookmark_added_rounded
-                    : Icons.bookmark_add_outlined,
-              ),
-              label: Text(
-                _editingSavedRoute
-                    ? 'Update Saved Route'
-                    : 'Save Route',
-                style: const TextStyle(
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: const Color(0xFF526FD1),
-                side: const BorderSide(
-                  color: Color(0xFF526FD1),
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(15),
-                ),
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 10),
-
-          // CREATE RIDE BUTTON
-          SizedBox(
-            width: double.infinity,
-            height: 52,
-            child: FilledButton.icon(
-              onPressed: !_allSelected || _saving ? null : _createRide,
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFF526FD1),
-                disabledBackgroundColor: const Color(0xFFD5DCEC),
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                elevation: 0,
-              ),
-              icon: _saving
-                  ? const SizedBox(
-                width: 19,
-                height: 19,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: Colors.white,
-                ),
-              )
-                  : const Icon(Icons.add_road_rounded),
-              label: Text(
-                _saving ? 'Please wait...' : 'Create Ride',
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
+          Text(
+            _missingText(),
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 14,
+              color: Color(0xFF8993A7),
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
+      ],
+    );
+
+    // Header and fields scroll only if space really runs out; the buttons are
+    // pinned at the bottom so they are always visible and tappable.
+    return _glassPanel(
+      padding: compact
+          ? const EdgeInsets.fromLTRB(18, 12, 18, 12)
+          : const EdgeInsets.fromLTRB(18, 16, 18, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Flexible(child: SingleChildScrollView(child: top)),
+          footer,
+        ],
       ),
+    );
+  }
+
+  // Gives the panel a bounded height and decides whether to use the compact
+  // variant. The panel never scales.
+  Widget _fittedPanel({required double maxW, required double maxH}) {
+    final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
+    final compact = keyboardOpen || maxH < 340;
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: maxW,
+        // Lower minimum so short landscape screens with the keyboard open do
+        // not overflow.
+        maxHeight: math.max(120.0, maxH),
+      ),
+      child: _locationPanel(compact: compact),
     );
   }
 
@@ -1315,129 +1498,116 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // MAIN SCREEN
+  // MAP + OVERLAYS (no bottom panel here, so it works in both layouts)
   // -------------------------------------------------------------------------
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF4F6FC),
-      appBar: AppBar(
-        backgroundColor: const Color(0xFFF7F8FC),
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        leading: IconButton(
-          onPressed: _saving
-              ? null
-              : () {
-            if (context.canPop()) {
-              context.pop();
-            } else {
-              Navigator.of(context).maybePop();
-            }
-          },
-          icon: const Icon(Icons.arrow_back_rounded),
-        ),
-        title: const Text(
-          'Create a ride',
-          style: TextStyle(
-            fontSize: 19,
-            fontWeight: FontWeight.w800,
-            color: Color(0xFF26334D),
-          ),
-        ),
-        centerTitle: false,
-      ),
-      body: LayoutBuilder(
-        builder: (context, box) {
-          // The panel can never be taller than the screen (keyboard open,
-          // landscape, small phones). Beyond this it scrolls instead of
-          // overflowing.
-          final panelMaxHeight = math.max(160.0, box.maxHeight - 24);
+  Widget _mapStack() {
+    final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
 
-          return Stack(
-            children: [
-              Positioned.fill(
-                child: FlutterMap(
-                  mapController: _mapController,
-                  options: MapOptions(
-                    initialCenter: _defaultCenter,
-                    initialZoom: 12,
-                    onTap: _onMapTap,
-                  ),
-                  children: [
-                    TileLayer(
-                      urlTemplate:
-                      'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      userAgentPackageName: 'com.pubsub.pubsub_chat',
-                    ),
-                    if (_routePoints.isNotEmpty)
-                      PolylineLayer(
-                        polylines: [
-                          Polyline(
-                            points: _routePoints,
-                            strokeWidth: 5,
-                            color: const Color(0xFF526FD1),
-                            borderStrokeWidth: 2,
-                            borderColor: Colors.white,
-                          ),
-                        ],
+    return LayoutBuilder(builder: (context, c) {
+      final h = c.maxHeight;
+      final w = c.maxWidth;
+
+      // Route fitting follows the real size of the map area.
+      _mapPadding = EdgeInsets.fromLTRB(
+        math.min(50.0, w * 0.12),
+        math.min(80.0, h * 0.25),
+        math.min(70.0, w * 0.15),
+        math.min(50.0, h * 0.15),
+      );
+
+      // Very short map (keyboard open, small phone): hide the buttons instead
+      // of letting them overlap. Short map: buttons use two columns, and the
+      // hint leaves room for both.
+      final showControls = h >= 130;
+      final twoColumns = h < 200;
+
+      return Stack(
+        children: [
+          Positioned.fill(
+            child: FlutterMap(
+              mapController: _mapController,
+              options: MapOptions(
+                initialCenter: _defaultCenter,
+                initialZoom: 12,
+                onTap: _onMapTap,
+              ),
+              children: [
+                TileLayer(
+                  urlTemplate:
+                  'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  userAgentPackageName: 'com.pubsub.pubsub_chat',
+                ),
+                if (_routePoints.isNotEmpty)
+                  PolylineLayer(
+                    polylines: [
+                      Polyline(
+                        points: _routePoints,
+                        strokeWidth: 5,
+                        color: const Color(0xFF526FD1),
+                        borderStrokeWidth: 2,
+                        borderColor: Colors.white,
                       ),
-                    MarkerLayer(
-                      markers: [
-                        for (final field in _RideField.values)
-                          if (_pointOf(field) != null) _buildMarker(field),
-                      ],
-                    ),
-                    const SimpleAttributionWidget(
-                      source: Text('OpenStreetMap contributors'),
-                    ),
+                    ],
+                  ),
+                MarkerLayer(
+                  markers: [
+                    for (final field in _RideField.values)
+                      if (_pointOf(field) != null) _buildMarker(field),
                   ],
                 ),
-              ),
-
-              // MAP CONTROLS
-              Positioned(
-                top: 16,
-                right: 16,
-                child: Column(
-                  children: [
-                    _mapControl(
-                      icon: Icons.my_location_rounded,
-                      onTap: _useCurrentLocation,
-                    ),
-                    const SizedBox(height: 9),
-                    _mapControl(
-                      icon: Icons.add_rounded,
-                      onTap: () {
-                        final zoom = _mapController.camera.zoom;
-                        _mapController.move(
-                          _mapController.camera.center,
-                          zoom + 1,
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 9),
-                    _mapControl(
-                      icon: Icons.remove_rounded,
-                      onTap: () {
-                        final zoom = _mapController.camera.zoom;
-                        _mapController.move(
-                          _mapController.camera.center,
-                          zoom - 1,
-                        );
-                      },
-                    ),
-                  ],
+                const SimpleAttributionWidget(
+                  source: Text('OpenStreetMap contributors'),
                 ),
-              ),
+              ],
+            ),
+          ),
 
-              // MAP SELECTION HINT
-              if (!_allSelected || _target != null)
-                Positioned(
-                  top: 16,
-                  left: 16,
-                  right: 75,
+          // MAP CONTROLS: a vertical Wrap flows into a second column on short
+          // maps instead of overflowing.
+          if (showControls)
+            Positioned(
+              top: 16,
+              right: 16,
+              bottom: 16,
+              child: Wrap(
+                direction: Axis.vertical,
+                textDirection: TextDirection.rtl,
+                spacing: 9,
+                runSpacing: 9,
+                children: [
+                  _mapControl(
+                    icon: Icons.my_location_rounded,
+                    onTap: _useCurrentLocation,
+                  ),
+                  _mapControl(
+                    icon: Icons.add_rounded,
+                    onTap: () => _mapController.move(
+                      _mapController.camera.center,
+                      _mapController.camera.zoom + 1,
+                    ),
+                  ),
+                  _mapControl(
+                    icon: Icons.remove_rounded,
+                    onTap: () => _mapController.move(
+                      _mapController.camera.center,
+                      _mapController.camera.zoom - 1,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          // MAP SELECTION HINT (hidden while typing to save space)
+          if ((!_allSelected || _target != null) && !keyboardOpen)
+            Positioned(
+              top: 16,
+              left: 16,
+              right: twoColumns ? 130 : 75,
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
                   child: _glassPanel(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
@@ -1453,9 +1623,9 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                         const SizedBox(width: 9),
                         Expanded(
                           child: Text(
-                            'Search or tap the map: ${_statusText()}',
+                            _statusText(),
                             style: const TextStyle(
-                              fontSize: 12,
+                              fontSize: 14,
                               fontWeight: FontWeight.w700,
                               color: Color(0xFF52607A),
                             ),
@@ -1465,58 +1635,157 @@ class _CreateRideScreenState extends State<CreateRideScreen> {
                     ),
                   ),
                 ),
+              ),
+            ),
 
-              // BOTTOM PANEL
-              Positioned(
-                left: 12,
-                right: 12,
-                bottom: 12,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: panelMaxHeight),
-                  child: SingleChildScrollView(
-                    child: _locationPanel(),
+          // CURRENT LOCATION LOADING
+          if (_gettingLocation)
+            Positioned(
+              top: 75,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: _glassPanel(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                        ),
+                      ),
+                      SizedBox(width: 10),
+                      Text(
+                        'Finding your location...',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
+            ),
+        ],
+      );
+    });
+  }
 
-              // CURRENT LOCATION LOADING
-              if (_gettingLocation)
-                Positioned(
-                  top: 75,
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: _glassPanel(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
+  // -------------------------------------------------------------------------
+  // MAIN SCREEN
+  // -------------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      // Blocks the system back gesture while saving or creating.
+      canPop: !_saving,
+      child: MediaQuery.withClampedTextScaling(
+        minScaleFactor: 0.9,
+        maxScaleFactor: 1.3,
+        child: Scaffold(
+          backgroundColor: const Color(0xFFF4F6FC),
+          appBar: AppBar(
+            backgroundColor: const Color(0xFFF7F8FC),
+            surfaceTintColor: Colors.transparent,
+            elevation: 0,
+            leading: IconButton(
+              onPressed: _saving
+                  ? null
+                  : () {
+                if (context.canPop()) {
+                  context.pop();
+                } else {
+                  Navigator.of(context).maybePop();
+                }
+              },
+              icon: const Icon(Icons.arrow_back_rounded),
+            ),
+            title: const Text(
+              'Create a ride',
+              style: TextStyle(
+                fontSize: 19,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF26334D),
+              ),
+            ),
+            centerTitle: false,
+          ),
+          // Keeps the panel clear of the gesture bar and landscape notches.
+          body: SafeArea(
+            top: false,
+            child: LayoutBuilder(
+              // FIX: the parameter is `_`, not `context`, so the code below
+              // uses the State's context. The inner context sits inside the
+              // Scaffold, which has already shrunk the body for the keyboard,
+              // so viewInsets.bottom was always 0 there.
+              builder: (_, box) {
+                final wide = box.maxWidth >= _wideBreakpoint &&
+                    box.maxHeight >= _wideMinHeight;
+                final keyboardOpen =
+                    MediaQuery.of(context).viewInsets.bottom > 0;
+
+                final map = KeyedSubtree(key: _mapKey, child: _mapStack());
+
+                // WIDE (tablet, web, tall landscape):
+                // panel in its own column beside the map, nothing overlaps.
+                if (wide) {
+                  final panelW = (box.maxWidth * 0.36).clamp(340.0, 440.0);
+
+                  return Row(
+                    children: [
+                      SizedBox(
+                        width: panelW,
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Align(
+                            alignment: Alignment.topCenter,
+                            child: _fittedPanel(
+                              maxW: panelW - 24,
+                              maxH: box.maxHeight - 24,
+                            ),
+                          ),
+                        ),
                       ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                            ),
-                          ),
-                          SizedBox(width: 10),
-                          Text(
-                            'Finding your location...',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
+                      Expanded(child: map),
+                    ],
+                  );
+                }
+
+                // NARROW (portrait phones, split-screen, short landscape):
+                // map on top, panel underneath.
+                final bodyH = box.maxHeight;
+
+                // Keyboard open: the panel takes almost everything and leaves
+                // a small map strip (about 70px, never 0, so FlutterMap
+                // always has a valid size).
+                final panelMax = keyboardOpen
+                    ? bodyH - 70
+                    : math.max(bodyH * 0.5, bodyH - 190);
+
+                return Column(
+                  children: [
+                    Expanded(child: map),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                      child: _fittedPanel(
+                        maxW: box.maxWidth - 24,
+                        maxH: panelMax - 20,
                       ),
                     ),
-                  ),
-                ),
-            ],
-          );
-        },
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -1,4 +1,3 @@
-
 import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -171,6 +170,9 @@ class _RidesScreenState extends State<RidesScreen> {
   }
 
   Future<void> _pickSavedRoute() async {
+    // Created once, so rotating the phone doesn't reload the list.
+    final stream = _service.watchSavedRoutes(_uid);
+
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -178,151 +180,97 @@ class _RidesScreenState extends State<RidesScreen> {
       useSafeArea: true,
       constraints: const BoxConstraints(maxWidth: 560),
       builder: (sheetContext) {
-        final maxHeight =
-            MediaQuery.of(sheetContext).size.height * 0.7;
+        final size = MediaQuery.sizeOf(sheetContext);
+        final bottom = MediaQuery.viewPaddingOf(sheetContext).bottom;
+        final short = size.height < 500; // landscape phones
+        final side = size.width < 360 ? 12.0 : 16.0;
 
         return ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: maxHeight),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(20, 0, 20, 4),
-                child: Text(
-                  'Create ride from a saved route',
-                  style: TextStyle(
-                    color: _C.ink,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
+          constraints: BoxConstraints(
+            maxHeight: size.height * (short ? 0.95 : 0.75),
+          ),
+          child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: stream,
+            builder: (context, snapshot) {
+              final routes = snapshot.data?.docs ?? [];
+
+              // Header and list scroll together, so nothing overflows.
+              return ListView(
+                shrinkWrap: true,
+                padding: EdgeInsets.fromLTRB(side, 0, side, 20 + bottom),
+                children: [
+                  const Text(
+                    'Create ride from a saved route',
+                    style: TextStyle(
+                      color: _C.ink,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
-                child: Text(
-                  'Pick a route. You can still change it before creating.',
-                  style: TextStyle(
-                    color: Colors.blueGrey.shade500,
-                    fontSize: 12.5,
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Pick a route. You can still change it before creating.',
+                    style: TextStyle(color: _C.muted, fontSize: 12.5),
                   ),
-                ),
-              ),
-              const Divider(height: 1),
-              Flexible(
-                child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                  stream: _service.watchSavedRoutes(_uid),
-                  builder: (context, snapshot) {
-                    if (snapshot.hasError) {
-                      return const Padding(
-                        padding: EdgeInsets.all(28),
-                        child: Center(
-                          child: Text('Could not load saved routes.'),
+                  const SizedBox(height: 14),
+                  if (snapshot.hasError)
+                    const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Text(
+                        'Could not load saved routes.',
+                        textAlign: TextAlign.center,
+                      ),
+                    )
+                  else if (!snapshot.hasData)
+                    const Padding(
+                      padding: EdgeInsets.all(28),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (routes.isEmpty) ...[
+                      const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text(
+                          'No saved routes yet. Save one while creating a ride.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: _C.muted),
                         ),
-                      );
-                    }
-
-                    if (!snapshot.hasData) {
-                      return const Padding(
-                        padding: EdgeInsets.all(28),
-                        child: Center(
-                          child: CircularProgressIndicator(),
+                      ),
+                      Center(
+                        child: FilledButton.icon(
+                          onPressed: () {
+                            Navigator.pop(sheetContext);
+                            if (mounted) this.context.push('/create-ride');
+                          },
+                          icon: const Icon(Icons.add_road),
+                          label: const Text('Create new ride'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: _C.primary,
+                          ),
                         ),
-                      );
-                    }
-
-                    final routes = snapshot.data!.docs;
-
-                    if (routes.isEmpty) {
-                      return Padding(
-                        padding: const EdgeInsets.all(28),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.bookmark_border_rounded,
-                              size: 44,
-                              color: Colors.grey.shade400,
-                            ),
-                            const SizedBox(height: 12),
-                            const Text(
-                              'No saved routes yet',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w800,
-                                color: _C.ink,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              'Save a route while creating a ride and it '
-                                  'will show up here.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.blueGrey.shade500,
-                                fontSize: 12.5,
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            FilledButton.icon(
-                              onPressed: () {
-                                Navigator.pop(sheetContext);
-                                if (mounted) {
-                                  context.push('/create-ride');
-                                }
-                              },
-                              icon: const Icon(Icons.add_road),
-                              label: const Text('Create new ride'),
-                              style: FilledButton.styleFrom(
-                                backgroundColor: _C.primary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }
-
-                    return ListView.separated(
-                      shrinkWrap: true,
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-                      itemCount: routes.length,
-                      separatorBuilder: (_, __) =>
-                      const SizedBox(height: 8),
-                      itemBuilder: (context, index) {
-                        final doc = routes[index];
-                        final data = doc.data();
-                        final name =
-                            data['name']?.toString() ?? 'Unnamed route';
-
-                        return Material(
+                      ),
+                    ] else
+                      for (final doc in routes)
+                        Card(
+                          elevation: 0,
                           color: Colors.white,
+                          margin: const EdgeInsets.only(bottom: 8),
+                          clipBehavior: Clip.antiAlias,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(16),
                             side: const BorderSide(color: _C.border),
                           ),
                           child: ListTile(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            leading: Container(
-                              width: 42,
-                              height: 42,
-                              decoration: BoxDecoration(
-                                color: _C.tint,
-                                borderRadius: BorderRadius.circular(13),
-                              ),
-                              child: const Icon(
-                                Icons.bookmark_rounded,
-                                color: _C.primary,
-                              ),
+                            leading: const Icon(
+                              Icons.bookmark_rounded,
+                              color: _C.primary,
                             ),
                             title: Text(
-                              name,
-                              maxLines: 1,
+                              doc.data()['name']?.toString() ?? 'Unnamed route',
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                fontWeight: FontWeight.w800,
                                 color: _C.ink,
+                                fontWeight: FontWeight.w800,
                               ),
                             ),
                             subtitle: const Text('Tap to create a ride'),
@@ -332,17 +280,15 @@ class _RidesScreenState extends State<RidesScreen> {
                             ),
                             onTap: () {
                               Navigator.pop(sheetContext);
-                              if (!mounted) return;
-                              _createFromSavedRoute(doc.id, data);
+                              if (mounted) {
+                                _createFromSavedRoute(doc.id, doc.data());
+                              }
                             },
                           ),
-                        );
-                      },
-                    );
-                  },
-                ),
-              ),
-            ],
+                        ),
+                ],
+              );
+            },
           ),
         );
       },
@@ -381,7 +327,7 @@ class _RidesScreenState extends State<RidesScreen> {
 
   Widget _buildContent() {
     return SafeArea(
-      bottom: false,
+      bottom: true,
       child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
         stream: _ridesStream,
         builder: (context, snapshot) {
@@ -445,8 +391,7 @@ class _RidesScreenState extends State<RidesScreen> {
       return [fill(_buildErrorState())];
     }
 
-    if (snapshot.connectionState == ConnectionState.waiting &&
-        docs.isEmpty) {
+    if (snapshot.connectionState == ConnectionState.waiting && docs.isEmpty) {
       return [_gridSliver(side, 6, (_, __) => _skeletonCard())];
     }
 
@@ -499,16 +444,18 @@ class _RidesScreenState extends State<RidesScreen> {
       int count,
       Widget Function(BuildContext, int) builder,
       ) {
-    final scale =
-        MediaQuery.textScalerOf(context).scale(14).clamp(14.0, 22.0) /
-            14;
+    final textScale =
+    MediaQuery.textScalerOf(context).scale(14).clamp(14.0, 22.0);
+    final scale = textScale / 14;
 
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(
         side,
         4,
         side,
-        widget.embedded ? 24 : 96,
+        widget.embedded
+            ? 112 + MediaQuery.paddingOf(context).bottom
+            : 96 + MediaQuery.paddingOf(context).bottom,
       ),
       sliver: SliverGrid(
         gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
@@ -621,46 +568,37 @@ class _RidesScreenState extends State<RidesScreen> {
   }
 
   Widget _buildActions(bool wide) {
-    final findButton = FilledButton.icon(
-      onPressed: () => context.push('/find-rides'),
-      icon: const Icon(Icons.search_rounded),
-      label: const Text(
-        'Find a Ride',
-        overflow: TextOverflow.ellipsis,
-      ),
-      style: FilledButton.styleFrom(
-        backgroundColor: _C.primary,
-        foregroundColor: Colors.white,
-        minimumSize: const Size(0, 48),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-        ),
-      ),
-    );
-
     return Padding(
-      padding: EdgeInsets.fromLTRB(
-        0,
-        widget.embedded ? 14 : 12,
-        0,
-        8,
-      ),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: wide ? 420 : double.infinity,
+      padding: EdgeInsets.fromLTRB(0, widget.embedded ? 14 : 12, 0, 8),
+      child: Row(
+        children: [
+          // Takes whatever width the two icons leave.
+          Expanded(
+            child: SizedBox(
+              height: 48,
+              child: FilledButton.icon(
+                onPressed: () => context.push('/find-rides'),
+                icon: const Icon(Icons.search_rounded),
+                label: const Text(
+                  'Find a Ride',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                style: FilledButton.styleFrom(
+                  backgroundColor: _C.primary,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+              ),
+            ),
           ),
-          child: Row(
-            children: [
-              Expanded(child: findButton),
-              const SizedBox(width: 6),
-              _buildNotificationButton(),
-              const SizedBox(width: 4),
-              _buildOptionsMenu(),
-            ],
-          ),
-        ),
+          const SizedBox(width: 8),
+          _buildNotificationButton(),
+          const SizedBox(width: 4),
+          _buildOptionsMenu(),
+        ],
       ),
     );
   }
@@ -717,9 +655,8 @@ class _RidesScreenState extends State<RidesScreen> {
     final statusColor = isActive ? _C.green : _C.grey;
     final isFull = maxMembers > 0 && members >= maxMembers;
 
-    final progress = maxMembers > 0
-        ? (members / maxMembers).clamp(0.0, 1.0)
-        : 0.0;
+    final progress =
+    maxMembers > 0 ? (members / maxMembers).clamp(0.0, 1.0) : 0.0;
 
     final role = isDriver ? 'Driver' : 'Passenger';
 
@@ -781,7 +718,7 @@ class _RidesScreenState extends State<RidesScreen> {
                             const SizedBox(height: 4),
                             Text(
                               isDriver
-                                  ? 'You are the driver'
+                                  ? 'You are the Owner'
                                   : 'You are a passenger',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -998,7 +935,7 @@ class _RidesScreenState extends State<RidesScreen> {
     return _stateView(
       icon: Icons.directions_car_outlined,
       title: 'No rides yet',
-      message: 'Create a ride, or find one and send a request to the driver.',
+      message: 'Create a ride, or find one and send a request to the owner.',
       actions: [
         FilledButton.icon(
           onPressed: () => context.push('/find-rides'),
@@ -1021,8 +958,7 @@ class _RidesScreenState extends State<RidesScreen> {
   }
 
   Widget _buildFilterEmpty() {
-    final label =
-    _filter == _RideFilter.active ? 'active' : 'ended';
+    final label = _filter == _RideFilter.active ? 'active' : 'ended';
 
     return _stateView(
       icon: Icons.filter_list_off_rounded,
