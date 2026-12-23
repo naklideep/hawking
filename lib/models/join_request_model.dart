@@ -1,18 +1,19 @@
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 class JoinRequestModel {
   final String id;
-  final String userId; // the passenger
+  final String userId;
   final String userName;
   final String userEmail;
   final String? userPhotoUrl;
-  final String targetType; // 'channel', 'group' or 'ride'
+  final String targetType;
   final String targetId;
   final String targetName;
-  final String ownerId; // driver/owner of the target
-  final String direction; // 'invite' (owner -> user) or 'request' (user -> owner)
-  final String? message; // optional note from passenger
-  final String status; // 'pending', 'approved', 'rejected'
+  final String ownerId;
+  final String direction;
+  final String? message;
+  final String status;
   final String? reviewedBy;
   final String? rejectionReason;
   final DateTime createdAt;
@@ -38,9 +39,13 @@ class JoinRequestModel {
   });
 
   bool get isInvite => direction == 'invite';
+
   bool get isRideRequest => direction == 'request';
 
-  factory JoinRequestModel.fromMap(Map<String, dynamic> map, {String? id}) {
+  factory JoinRequestModel.fromMap(
+      Map<String, dynamic> map, {
+        String? id,
+      }) {
     return JoinRequestModel(
       id: id ?? map['id'] as String? ?? '',
       userId: map['userId'] as String? ?? '',
@@ -57,13 +62,15 @@ class JoinRequestModel {
       reviewedBy: map['reviewedBy'] as String?,
       rejectionReason: map['rejectionReason'] as String?,
       createdAt: _toDateTime(map['createdAt']),
-      reviewedAt:
-      map['reviewedAt'] != null ? _toDateTime(map['reviewedAt']) : null,
+      reviewedAt: map['reviewedAt'] != null
+          ? _toDateTime(map['reviewedAt'])
+          : null,
     );
   }
 
   factory JoinRequestModel.fromFirestore(DocumentSnapshot doc) {
     final data = doc.data() as Map<String, dynamic>? ?? {};
+
     return JoinRequestModel.fromMap(data, id: doc.id);
   }
 
@@ -83,8 +90,9 @@ class JoinRequestModel {
     'reviewedBy': reviewedBy,
     'rejectionReason': rejectionReason,
     'createdAt': Timestamp.fromDate(createdAt),
-    'reviewedAt':
-    reviewedAt != null ? Timestamp.fromDate(reviewedAt!) : null,
+    'reviewedAt': reviewedAt != null
+        ? Timestamp.fromDate(reviewedAt!)
+        : null,
   };
 
   Map<String, dynamic> toCreateMap() => {
@@ -105,44 +113,6 @@ class JoinRequestModel {
     'createdAt': FieldValue.serverTimestamp(),
     'reviewedAt': null,
   };
-
-  JoinRequestModel copyWith({
-    String? id,
-    String? userId,
-    String? userName,
-    String? userEmail,
-    String? userPhotoUrl,
-    String? targetType,
-    String? targetId,
-    String? targetName,
-    String? ownerId,
-    String? direction,
-    String? message,
-    String? status,
-    String? reviewedBy,
-    String? rejectionReason,
-    DateTime? createdAt,
-    DateTime? reviewedAt,
-  }) {
-    return JoinRequestModel(
-      id: id ?? this.id,
-      userId: userId ?? this.userId,
-      userName: userName ?? this.userName,
-      userEmail: userEmail ?? this.userEmail,
-      userPhotoUrl: userPhotoUrl ?? this.userPhotoUrl,
-      targetType: targetType ?? this.targetType,
-      targetId: targetId ?? this.targetId,
-      targetName: targetName ?? this.targetName,
-      ownerId: ownerId ?? this.ownerId,
-      direction: direction ?? this.direction,
-      message: message ?? this.message,
-      status: status ?? this.status,
-      reviewedBy: reviewedBy ?? this.reviewedBy,
-      rejectionReason: rejectionReason ?? this.rejectionReason,
-      createdAt: createdAt ?? this.createdAt,
-      reviewedAt: reviewedAt ?? this.reviewedAt,
-    );
-  }
 
   static DateTime _toDateTime(dynamic value) {
     if (value is Timestamp) return value.toDate();
